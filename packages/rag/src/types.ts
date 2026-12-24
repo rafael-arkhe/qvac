@@ -265,6 +265,76 @@ export interface DeleteDocumentsResult {
   revision: number
 }
 
+export type AsmDocumentStatus = 'active' | 'retired'
+
+export interface AsmUncertaintyMetadata {
+  // Overall uncertainty score in [0, 1] (0 = certain, 1 = maximally uncertain).
+  score: number
+  // Optional epistemic and aleatoric components, each in [0, 1].
+  epistemic?: number
+  aleatoric?: number
+  // Optional provenance of the uncertainty estimate (e.g. 'conformal', 'verifier').
+  source?: string
+  // ISO-8601 timestamp when uncertainty was last evaluated.
+  updatedAt?: string
+}
+
+export interface AsmRetirementMetadata {
+  retired: true
+  retiredAt: string
+  reason: string
+  supersededBy?: string
+  candidateActId?: string
+}
+
+export interface AsmDocumentMetadata {
+  status: AsmDocumentStatus
+  uncertainty?: AsmUncertaintyMetadata
+  retirement?: AsmRetirementMetadata
+}
+
+export interface SearchAsmFilter {
+  // When true, excludes documents marked as retired in `metadata.asm`.
+  // Defaults to false so search behavior is unchanged unless explicitly requested.
+  excludeRetired?: boolean
+  // When set, excludes documents whose `metadata.asm.uncertainty.score` exceeds this threshold.
+  maxUncertainty?: number
+}
+
+export interface UpdateDocumentUncertaintyParams {
+  namespace: string
+  documentId: string
+  uncertainty: AsmUncertaintyMetadata
+}
+
+export interface UpdateDocumentUncertaintyResult {
+  namespace: string
+  documentId: string
+  generation: number
+  chunkCount: number
+  revision: number
+  asm: AsmDocumentMetadata
+}
+
+export interface RetireDocumentParams {
+  namespace: string
+  documentId: string
+  reason: string
+  retiredAt?: string
+  supersededBy?: string
+  candidateActId?: string
+  uncertainty?: AsmUncertaintyMetadata
+}
+
+export interface RetireDocumentResult {
+  namespace: string
+  documentId: string
+  generation: number
+  chunkCount: number
+  revision: number
+  asm: AsmDocumentMetadata
+}
+
 export interface SearchScope {
   namespace: string
   documentIds?: string[]
@@ -361,6 +431,7 @@ export interface DocumentPage {
   generation: number
   chunkCount: number
   metadata?: Record<string, unknown>
+  asm?: AsmDocumentMetadata
   chunks: DocumentChunk[]
   // The `fromOrdinal` of the next page; null after the last chunk.
   nextOrdinal: number | null
@@ -384,6 +455,7 @@ export interface DocumentSummary {
   // gives ingest order. 0 for documents written before revisions were recorded.
   revision: number
   metadata?: Record<string, unknown>
+  asm?: AsmDocumentMetadata
 }
 
 export interface DocumentListPage {

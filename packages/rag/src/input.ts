@@ -3,10 +3,14 @@ import { z } from 'zod'
 import { QvacErrorRAG, ERR_CODES } from './errors.js'
 import { fromZodError } from './validation.js'
 import { hasProtoKey, metadataProblem, name, optionalJson, rowSizeProblem, text } from './limits.js'
+import { ASM_METADATA_KEY, asmUncertaintySchema, parseAsmMetadata } from './documents.js'
 import type {
+  AsmRetirementMetadata,
+  AsmUncertaintyMetadata,
   DeleteDocumentsParams,
   ImportOptions,
   IngestOptions,
+  SearchAsmFilter,
   VectorEncoding
 } from './types.js'
 
@@ -130,6 +134,14 @@ const deleteSchema = z
   })
   .strict()
 
+const searchFilterSchema = z
+  .object({
+    excludeRetired: z.boolean().optional(),
+    maxUncertainty: z.number().finite().min(0).max(1).optional()
+  })
+  .strict()
+  .optional()
+
 const searchSchema = z
   .object({
     scope: z.unknown(),
@@ -138,6 +150,7 @@ const searchSchema = z
     k: z.number().int().positive(),
     perDocument: z.number().int().positive().optional(),
     minScore: z.number().finite().optional(),
+    filter: searchFilterSchema,
     signal: signalSchema.optional()
   })
   .strict()
@@ -149,7 +162,28 @@ const textSearchSchema = z
     k: z.number().int().positive(),
     perDocument: z.number().int().positive().optional(),
     minScore: z.number().finite().optional(),
+    filter: searchFilterSchema,
     signal: signalSchema.optional()
+  })
+  .strict()
+
+const updateUncertaintySchema = z
+  .object({
+    namespace: name,
+    documentId: name,
+    uncertainty: asmUncertaintySchema
+  })
+  .strict()
+
+const retireDocumentSchema = z
+  .object({
+    namespace: name,
+    documentId: name,
+    reason: name,
+    retiredAt: name.optional(),
+    supersededBy: name.optional(),
+    candidateActId: name.optional(),
+    uncertainty: asmUncertaintySchema.optional()
   })
   .strict()
 
@@ -193,6 +227,12 @@ function toJsonMetadata(
   const problem = metadataProblem(json)
   if (problem) {
     throw new QvacErrorRAG({ code: ERR_CODES.INVALID_INPUT, adds: `document '${id}' ${problem}` })
+  }
+  if (ASM_METADATA_KEY in json) {
+    json[ASM_METADATA_KEY] = parseAsmMetadata(
+      json[ASM_METADATA_KEY],
+      `document '${id}' metadata.${ASM_METADATA_KEY}`
+    )
   }
   return json
 }
@@ -364,6 +404,7 @@ export type ValidSearch = {
   k: number
   perDocument?: number
   minScore?: number
+  filter?: SearchAsmFilter
   signal?: AbortSignal
 } & ({ vector: Float32Array; spaceId: string; query?: undefined } | { query: string })
 
@@ -371,8 +412,8 @@ export function parseSearch(params: unknown): ValidSearch {
   if (hasKey(params, 'query')) {
     const parsed = textSearchSchema.safeParse(params)
     if (!parsed.success) throw invalidInput(parsed.error)
-    const { scope, query, k, perDocument, minScore, signal } = parsed.data
-    return { scope, query, k, perDocument, minScore, signal }
+    const { scope, query, k, perDocument, minScore, filter, signal } = parsed.data
+    return { scope, query, k, perDocument, minScore, filter, signal }
   }
   const parsed = searchSchema.safeParse(params)
   if (!parsed.success) throw invalidInput(parsed.error)
@@ -383,8 +424,43 @@ export function parseSearch(params: unknown): ValidSearch {
     k: parsed.data.k,
     perDocument: parsed.data.perDocument,
     minScore: parsed.data.minScore,
+    filter: parsed.data.filter,
     signal: parsed.data.signal
   }
+}
+
+export interface ValidUpdateUncertainty {
+  namespace: string
+  documentId: string
+  uncertainty: AsmUncertaintyMetadata
+}
+
+export function parseUpdateDocumentUncertainty(params: unknown): ValidUpdateUncertainty {
+  const parsed = updateUncertaintySchema.safeParse(params)
+  if (!parsed.success) throw invalidInput(parsed.error)
+  return parsed.data
+}
+
+export interface ValidRetireDocument {
+  namespace: string
+  documentId: string
+  retirement: AsmRetirementMetadata
+  uncertainty?: AsmUncertaintyMetadata
+}
+
+export function parseRetireDocument(params: unknown): ValidRetireDocument {
+  const parsed = retireDocumentSchema.safeParse(params)
+  if (!parsed.success) throw invalidInput(parsed.error)
+  const { namespace, documentId, reason, retiredAt, supersededBy, candidateActId, uncertainty } =
+    parsed.data
+  const retirement: AsmRetirementMetadata = {
+    retired: true,
+    retiredAt: retiredAt ?? new Date().toISOString(),
+    reason,
+    ...(supersededBy ? { supersededBy } : {}),
+    ...(candidateActId ? { candidateActId } : {})
+  }
+  return { namespace, documentId, retirement, uncertainty }
 }
 
 const MAX_PAGE = 1024

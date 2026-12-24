@@ -1,8 +1,141 @@
+import { z } from 'zod'
+
 import { QvacErrorRAG, ERR_CODES } from './errors.js'
 import { CHUNKS, DOCUMENTS, type ChunkRecord, type DocumentRecord } from './db/records.js'
+import { name } from './limits.js'
+import { fromZodError } from './validation.js'
 import type { HyperDBReader } from './db/db-types.js'
 import type { ValidList, ValidRead } from './input.js'
-import type { DocumentChunk, DocumentListPage, DocumentPage, DocumentSummary } from './types.js'
+import type {
+  AsmDocumentMetadata,
+  AsmRetirementMetadata,
+  AsmUncertaintyMetadata,
+  DocumentChunk,
+  DocumentListPage,
+  DocumentPage,
+  DocumentSummary
+} from './types.js'
+
+export const ASM_METADATA_KEY = 'asm'
+
+const unitInterval = z.number().finite().min(0).max(1)
+
+export const asmUncertaintySchema = z
+  .object({
+    score: unitInterval,
+    epistemic: unitInterval.optional(),
+    aleatoric: unitInterval.optional(),
+    source: name.optional(),
+    updatedAt: name.optional()
+  })
+  .strict()
+
+export const asmRetirementSchema = z
+  .object({
+    retired: z.literal(true),
+    retiredAt: name,
+    reason: name,
+    supersededBy: name.optional(),
+    candidateActId: name.optional()
+  })
+  .strict()
+
+export const asmMetadataSchema = z
+  .object({
+    status: z.enum(['active', 'retired']),
+    uncertainty: asmUncertaintySchema.optional(),
+    retirement: asmRetirementSchema.optional()
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.status === 'retired' && value.retirement === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['retirement'],
+        message: 'retirement metadata is required when status is retired'
+      })
+    }
+    if (value.status === 'active' && value.retirement !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['retirement'],
+        message: 'retirement metadata is only allowed when status is retired'
+      })
+    }
+  })
+
+export function parseAsmUncertainty(
+  input: unknown,
+  prefix = 'uncertainty'
+): AsmUncertaintyMetadata {
+  const parsed = asmUncertaintySchema.safeParse(input)
+  if (!parsed.success) throw fromZodError(ERR_CODES.INVALID_INPUT, parsed.error, prefix)
+  return parsed.data
+}
+
+export function parseAsmRetirement(input: unknown, prefix = 'retirement'): AsmRetirementMetadata {
+  const parsed = asmRetirementSchema.safeParse(input)
+  if (!parsed.success) throw fromZodError(ERR_CODES.INVALID_INPUT, parsed.error, prefix)
+  return parsed.data
+}
+
+export function parseAsmMetadata(input: unknown, prefix = ASM_METADATA_KEY): AsmDocumentMetadata {
+  const parsed = asmMetadataSchema.safeParse(input)
+  if (!parsed.success) throw fromZodError(ERR_CODES.INVALID_INPUT, parsed.error, prefix)
+  return parsed.data
+}
+
+export function extractAsmMetadata(
+  metadata: Record<string, unknown> | undefined
+): AsmDocumentMetadata | undefined {
+  if (!metadata || !(ASM_METADATA_KEY in metadata)) return undefined
+  const parsed = asmMetadataSchema.safeParse(metadata[ASM_METADATA_KEY])
+  return parsed.success ? parsed.data : undefined
+}
+
+export function isDocumentRetired(metadata: Record<string, unknown> | undefined): boolean {
+  const asm = extractAsmMetadata(metadata)
+  return asm?.status === 'retired' || asm?.retirement?.retired === true
+}
+
+export function withAsmMetadata(
+  metadata: Record<string, unknown> | undefined,
+  asm: AsmDocumentMetadata
+): Record<string, unknown> {
+  return {
+    ...(metadata ?? {}),
+    [ASM_METADATA_KEY]: parseAsmMetadata(asm)
+  }
+}
+
+export function mergeUncertaintyMetadata(
+  metadata: Record<string, unknown> | undefined,
+  uncertainty: AsmUncertaintyMetadata
+): { metadata: Record<string, unknown>; asm: AsmDocumentMetadata } {
+  const validUncertainty = parseAsmUncertainty(uncertainty)
+  const existing = extractAsmMetadata(metadata)
+  const asm: AsmDocumentMetadata = existing
+    ? { ...existing, uncertainty: validUncertainty }
+    : { status: 'active', uncertainty: validUncertainty }
+  return { metadata: withAsmMetadata(metadata, asm), asm }
+}
+
+export function markRetiredMetadata(
+  metadata: Record<string, unknown> | undefined,
+  retirement: AsmRetirementMetadata,
+  uncertainty?: AsmUncertaintyMetadata
+): { metadata: Record<string, unknown>; asm: AsmDocumentMetadata } {
+  const validRetirement = parseAsmRetirement(retirement)
+  const existing = extractAsmMetadata(metadata)
+  const nextUncertainty =
+    uncertainty !== undefined ? parseAsmUncertainty(uncertainty) : existing?.uncertainty
+  const asm: AsmDocumentMetadata = {
+    status: 'retired',
+    ...(nextUncertainty ? { uncertainty: nextUncertainty } : {}),
+    retirement: validRetirement
+  }
+  return { metadata: withAsmMetadata(metadata, asm), asm }
+}
 
 // One page of one generation, read from a single snapshot. Vectors stay out.
 export async function readDocumentPage(
@@ -38,12 +171,14 @@ export async function readDocumentPage(
       })
     }
   }
+  const asm = extractAsmMetadata(document.metadata)
   return {
     namespace,
     documentId,
     generation: document.generation,
     chunkCount: document.chunkCount,
     ...(document.metadata ? { metadata: document.metadata } : {}),
+    ...(asm ? { asm } : {}),
     chunks,
     nextOrdinal: end < document.chunkCount ? end : null
   }
@@ -89,12 +224,14 @@ export async function listDocumentPage(
 }
 
 function toSummary(document: DocumentRecord): DocumentSummary {
+  const asm = extractAsmMetadata(document.metadata)
   return {
     documentId: document.documentId,
     generation: document.generation,
     chunkCount: document.chunkCount,
     revision: document.revision ?? 0,
-    ...(document.metadata ? { metadata: document.metadata } : {})
+    ...(document.metadata ? { metadata: document.metadata } : {}),
+    ...(asm ? { asm } : {})
   }
 }
 
