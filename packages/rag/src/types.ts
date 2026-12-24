@@ -218,6 +218,7 @@ export interface EmbeddedChunkInput {
 export interface EmbeddedDocumentInput {
   id: string
   metadata?: Record<string, unknown>
+  memory?: MemoryMetadataInput
   spaceId?: string
   chunks: EmbeddedChunkInput[]
 }
@@ -227,6 +228,7 @@ export interface TextDocument {
   id: string
   text: string
   metadata?: Record<string, unknown>
+  memory?: MemoryMetadataInput
 }
 
 // A `rag-extract` chunk goes in as-is; its `tokenCount` is accepted and ignored.
@@ -242,6 +244,7 @@ export interface TextChunkInput {
 export interface ChunkedDocument {
   id: string
   metadata?: Record<string, unknown>
+  memory?: MemoryMetadataInput
   chunks: TextChunkInput[]
 }
 
@@ -329,6 +332,8 @@ export type SearchParams = (VectorQuery | TextQuery) & {
   k: number
   perDocument?: number
   minScore?: number
+  // When true, retired working memory entries are included for audit queries. Defaults to false.
+  includeRetired?: boolean
   // Checked between scan batches; an aborted search fails with OPERATION_CANCELLED.
   signal?: AbortSignal
 }
@@ -339,6 +344,7 @@ export type ScopedSearchParams = (VectorQuery | TextQuery) & {
   k: number
   perDocument?: number
   minScore?: number
+  includeRetired?: boolean
   signal?: AbortSignal
 }
 
@@ -366,6 +372,8 @@ export interface SearchHit {
   metadataJson?: string
   // The document's `metadata` from ingest, when it had any.
   documentMetadata?: Record<string, unknown>
+  // Auditable working memory state, when the document carries ASM metadata.
+  memory?: MemoryEntry
   citation: SearchCitation
   score: number
 }
@@ -396,6 +404,7 @@ export interface DocumentPage {
   generation: number
   chunkCount: number
   metadata?: Record<string, unknown>
+  memory?: MemoryEntry
   chunks: DocumentChunk[]
   // The `fromOrdinal` of the next page; null after the last chunk.
   nextOrdinal: number | null
@@ -407,6 +416,7 @@ export interface ListDocumentsParams {
   namespace: string
   after?: string
   limit?: number
+  includeRetired?: boolean
 }
 
 export type ScopedListDocumentsParams = Omit<ListDocumentsParams, 'namespace'>
@@ -419,6 +429,7 @@ export interface DocumentSummary {
   // gives ingest order. 0 for documents written before revisions were recorded.
   revision: number
   metadata?: Record<string, unknown>
+  memory?: MemoryEntry
 }
 
 export interface DocumentListPage {
@@ -514,8 +525,10 @@ export interface Rag {
   createNamespace(params: CreateNamespaceParams): Promise<NamespaceInfo>
   ingest(params: IngestParams, options?: IngestOptions): Promise<IngestResult>
   deleteDocuments(params: DeleteDocumentsParams): Promise<DeleteDocumentsResult>
+  retireDocument(params: RetireDocumentParams): Promise<RetireDocumentResult>
   search(params: SearchParams): Promise<SearchHit[]>
   readDocument(params: ReadDocumentParams): Promise<DocumentPage>
+  readMemoryAudit(params: ReadMemoryAuditParams): Promise<MemoryAuditTrail>
   listDocuments(params: ListDocumentsParams): Promise<DocumentListPage>
   exportNamespace(params: ExportNamespaceParams, options?: ExportOptions): AsyncIterable<Uint8Array>
   importNamespace(params: ImportNamespaceParams, options?: ImportOptions): Promise<ImportResult>

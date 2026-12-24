@@ -2,7 +2,14 @@ import { QvacErrorRAG, ERR_CODES } from './errors.js'
 import { CHUNKS, DOCUMENTS, type ChunkRecord, type DocumentRecord } from './db/records.js'
 import type { HyperDBReader } from './db/db-types.js'
 import type { ValidList, ValidRead } from './input.js'
-import type { DocumentChunk, DocumentListPage, DocumentPage, DocumentSummary } from './types.js'
+import { extractMemoryEntry, isRetiredDocument, toAuditableMemoryEntry } from './memory.js'
+import type {
+  DocumentChunk,
+  DocumentListPage,
+  DocumentPage,
+  DocumentSummary,
+  MemoryAuditTrail
+} from './types.js'
 
 // One page of one generation, read from a single snapshot. Vectors stay out.
 export async function readDocumentPage(
@@ -38,37 +45,67 @@ export async function readDocumentPage(
       })
     }
   }
+  const memory = extractMemoryEntry(document)
   return {
     namespace,
     documentId,
     generation: document.generation,
     chunkCount: document.chunkCount,
     ...(document.metadata ? { metadata: document.metadata } : {}),
+    ...(memory ? { memory } : {}),
     chunks,
     nextOrdinal: end < document.chunkCount ? end : null
   }
 }
 
-// Without `documentIds`, every document in the namespace, in key order. With
-// them, only those that exist, in the same order, so a bound handle never
-// learns about the rest.
+// Reads the full auditable working memory record and all chunks of a document,
+// including retired entries, so the audit trail remains recoverable.
+export async function readMemoryAudit(
+  reader: HyperDBReader,
+  namespace: string,
+  documentId: string
+): Promise<MemoryAuditTrail> {
+  const document = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+  if (!document) throw outOfScope(namespace, documentId)
+
+  const key = { namespace, documentId, generation: document.generation }
+  const chunks: DocumentChunk[] = []
+  for await (const chunk of reader.find<ChunkRecord>(CHUNKS, { gte: key, lte: key })) {
+    chunks.push({
+      chunkId: chunk.chunkId,
+      ordinal: chunk.ordinal,
+      content: chunk.content,
+      ...(chunk.metadataJson ? { metadataJson: chunk.metadataJson } : {})
+    })
+  }
+  return {
+    entry: toAuditableMemoryEntry(document),
+    chunks,
+    ...(document.metadata ? { metadata: document.metadata } : {})
+  }
+}
+
+// Without `documentIds`, every active document in the namespace, in key order
+// (or all documents including retired ones when `includeRetired` is true).
+// With `documentIds`, only those that exist, in the same order, so a bound
+// handle never learns about the rest.
 export async function listDocumentPage(
   reader: HyperDBReader,
   namespace: string,
   request: ValidList,
   documentIds?: string[]
 ): Promise<DocumentListPage> {
-  const { after, limit } = request
+  const { after, limit, includeRetired = false } = request
   const found: DocumentRecord[] = []
   if (documentIds === undefined) {
     const range =
       after === undefined
         ? { gte: { namespace }, lte: { namespace } }
         : { gt: { namespace, documentId: after }, lte: { namespace } }
-    for await (const document of reader.find<DocumentRecord>(DOCUMENTS, range, {
-      limit: limit + 1
-    })) {
+    for await (const document of reader.find<DocumentRecord>(DOCUMENTS, range)) {
+      if (!includeRetired && isRetiredDocument(document)) continue
       found.push(document)
+      if (found.length > limit) break
     }
   } else {
     const ids = Array.from(new Set(documentIds))
@@ -77,7 +114,9 @@ export async function listDocumentPage(
     for (const documentId of ids) {
       if (found.length > limit) break
       const document = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      if (document) found.push(document)
+      if (!document) continue
+      if (!includeRetired && isRetiredDocument(document)) continue
+      found.push(document)
     }
   }
 
@@ -89,12 +128,14 @@ export async function listDocumentPage(
 }
 
 function toSummary(document: DocumentRecord): DocumentSummary {
+  const memory = extractMemoryEntry(document)
   return {
     documentId: document.documentId,
     generation: document.generation,
     chunkCount: document.chunkCount,
     revision: document.revision ?? 0,
-    ...(document.metadata ? { metadata: document.metadata } : {})
+    ...(document.metadata ? { metadata: document.metadata } : {}),
+    ...(memory ? { memory } : {})
   }
 }
 

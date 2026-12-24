@@ -3,6 +3,15 @@ import qvacCrypto from '#crypto'
 
 import { QvacErrorRAG, ERR_CODES, toRagError } from './errors.js'
 import {
+  ASM_METADATA_KEY,
+  buildRetiredMetadata,
+  readStoredEnvelope,
+  type MemoryRetirementRecord,
+  type RetireDocumentParams,
+  type RetireDocumentResult
+} from './memory.js'
+import { rowSizeProblem } from './limits.js'
+import {
   encodingOf,
   F16_MAX,
   MAX_NATIVE_ID,
@@ -77,13 +86,42 @@ export async function writeGeneration(
     })
   }
 
+  const previousEnvelope = previous ? readStoredEnvelope(previous.metadata) : null
+  const nextEnvelope = readStoredEnvelope(document.metadata)
+  const metadata =
+    previousEnvelope && previousEnvelope.retirement_history.length > 0 && nextEnvelope
+      ? {
+          ...document.metadata,
+          [ASM_METADATA_KEY]: {
+            ...nextEnvelope,
+            retirement_history: [
+              ...previousEnvelope.retirement_history,
+              ...nextEnvelope.retirement_history
+            ]
+          }
+        }
+      : document.metadata
+  const effectiveContentHash =
+    metadata === document.metadata
+      ? contentHash
+      : hashContent(
+          ns.spaceId,
+          metadata,
+          document.chunks.map((chunk) => ({
+            id: chunk.id,
+            content: chunk.content,
+            metadataJson: chunk.metadataJson
+          })),
+          document.chunks.map((chunk) => chunk.embedding)
+        )
+
   await tx.insert(DOCUMENTS, {
     namespace,
     documentId: document.id,
     generation,
     chunkCount: document.chunks.length,
-    contentHash,
-    metadata: document.metadata,
+    contentHash: effectiveContentHash,
+    metadata,
     updatedAt: new Date(),
     revision: ns.revision + 1
   })
@@ -92,6 +130,66 @@ export async function writeGeneration(
   await tx.flush()
   await indexes.apply(namespace, revision, added, () => concatEmbeddings(document), removed)
   return { revision, removedChunks: removed.length }
+}
+
+// Non-destructively retires a working memory document: preserves the document
+// row, all of its chunks and native IDs (no DELETE, no tombstone), records the
+// retirement trail and optional `superseded_by` link, and advances the
+// namespace revision so open indexes stay aligned.
+export async function retireDocument(
+  tx: HyperDBTransaction,
+  indexes: IndexRegistry,
+  ns: NamespaceRecord,
+  document: DocumentRecord,
+  params: Omit<RetireDocumentParams, 'namespace' | 'documentId'>
+): Promise<RetireDocumentResult> {
+  const { namespace, documentId, generation } = document
+  if (params.superseded_by === documentId) {
+    throw new QvacErrorRAG({
+      code: ERR_CODES.INVALID_INPUT,
+      adds: `document '${documentId}' cannot supersede itself`
+    })
+  }
+  const retirement: MemoryRetirementRecord = {
+    document_id: documentId,
+    namespace,
+    generation,
+    retired_at: new Date().toISOString(),
+    reason: params.reason,
+    ...(params.superseded_by !== undefined ? { superseded_by: params.superseded_by } : {}),
+    ...(params.retired_by !== undefined ? { retired_by: params.retired_by } : {}),
+    ...(params.candidate_act_id !== undefined ? { candidate_act_id: params.candidate_act_id } : {})
+  }
+  const updatedMetadata = buildRetiredMetadata(document, retirement)
+  const problem = rowSizeProblem(namespace, documentId, updatedMetadata, [], 0)
+  if (problem) throw new QvacErrorRAG({ code: ERR_CODES.INVALID_INPUT, adds: problem })
+
+  const key = { namespace, documentId, generation }
+  const chunks = await tx.find<ChunkRecord>(CHUNKS, { gte: key, lte: key }).toArray()
+  const contentHash = hashContent(
+    ns.spaceId,
+    updatedMetadata,
+    chunks.map((chunk) => ({
+      id: chunk.chunkId,
+      content: chunk.content,
+      metadataJson: chunk.metadataJson
+    })),
+    []
+  )
+
+  const revision = ns.revision + 1
+  await tx.insert(DOCUMENTS, {
+    ...document,
+    contentHash,
+    metadata: updatedMetadata,
+    updatedAt: new Date(),
+    revision
+  })
+  await appendMutation(tx, ns, [], [], ns.nextNativeId)
+  await indexes.prune(tx, namespace)
+  await tx.flush()
+  await indexes.apply(namespace, revision, [], () => new Float32Array(0), [])
+  return { documentId, generation, revision, status: 'retired', retirement }
 }
 
 // Removes a document and records `generation` (its own unless a later one is
