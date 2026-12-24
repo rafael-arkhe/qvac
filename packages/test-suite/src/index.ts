@@ -10,6 +10,25 @@ export type { TestDefinitions, ExtractTest, HandlerFn } from './core/base-execut
 
 // Schema exports (for validation)
 export { expectationSchema } from './schemas/expectations.js'
+export {
+  ABLATION_MANIFEST_SCHEMA_VERSION,
+  DEFAULT_MIN_SEEDS,
+  epistemicStatusSchema,
+  ablationHooksSchema,
+  ablationRegimeResultSchema,
+  ablationComparisonSchema,
+  ablationVerdictSchema,
+  ablationManifestSchema
+} from './schemas/ablation-manifest.js'
+export type {
+  EpistemicStatus,
+  AblationHooks,
+  AblatableRunner,
+  AblationRegimeResult,
+  AblationComparison,
+  AblationVerdict,
+  AblationManifest
+} from './schemas/ablation-manifest.js'
 export { mqttConnectionSchema } from './schemas/mqtt-config.js'
 export { testDefinitionSchema, stepSchema } from './types/test-definition.js'
 export { qvacTestConfigSchema } from './types/config.js'
