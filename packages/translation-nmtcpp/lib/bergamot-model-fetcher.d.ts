@@ -6,6 +6,24 @@
  *
  * This module does NOT touch OPUS or IndicTrans models.
  */
+export interface BareFetchResponse {
+    ok: boolean;
+    status: number;
+    headers?: {
+        get(name: string): string | null;
+    };
+    arrayBuffer(): Promise<ArrayBuffer>;
+    json(): Promise<unknown>;
+}
+export type BareFetch = (url: string, options?: {
+    redirect?: string;
+    follow?: number;
+}) => Promise<BareFetchResponse>;
+export interface DownloadBergamotOptions {
+    maxBytes?: number;
+    fetch?: BareFetch;
+}
+export declare const MAX_BERGAMOT_ARTIFACT_BYTES: number;
 /** Filenames expected for a Bergamot language pair. */
 export interface BergamotFileNames {
     modelName: string;
@@ -14,6 +32,12 @@ export interface BergamotFileNames {
     lexName: string;
 }
 export declare function normalizeBcp47Lang(lang: string): string;
+/**
+ * Resolves a model artifact destination path safely inside `destDir`.
+ * Rejects empty names, `.`/`..`, path separators, NUL bytes, and any resolved
+ * path escaping `path.resolve(destDir)`.
+ */
+export declare function resolveSafeModelDestPath(destDir: string, filename: string): string;
 /**
  * Returns expected Bergamot model filenames for a language pair.
  * CJK target languages (zh, ja, ko) use separate src/trg vocabs.
@@ -28,7 +52,7 @@ export declare function hasBergamotModelFiles(dir: string): boolean;
  * Downloads Bergamot model files from Mozilla's Firefox Remote Settings CDN.
  * This is the same source Firefox itself uses for translation models.
  */
-export declare function downloadBergamotFromFirefox(srcLang: string, dstLang: string, destDir: string): Promise<string>;
+export declare function downloadBergamotFromFirefox(srcLang: string, dstLang: string, destDir: string, options?: DownloadBergamotOptions): Promise<string>;
 /**
  * Ensures Bergamot model files are present in destDir for a given language pair.
  *

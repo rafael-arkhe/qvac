@@ -40,6 +40,7 @@ function isMissingModuleError(error: unknown, moduleName: string): boolean {
 interface FirefoxAttachment {
   location?: string;
   filename?: string;
+  hash?: string;
 }
 
 interface FirefoxRecord {
@@ -52,16 +53,24 @@ interface FirefoxRecord {
 // Minimal surface of `bare-fetch` used here. The shipped bare-fetch typings
 // omit the `redirect`/`follow` options this module relies on, so we describe
 // only what we call and resolve the module lazily via require().
-interface BareFetchResponse {
+export interface BareFetchResponse {
   ok: boolean;
   status: number;
+  headers?: { get(name: string): string | null };
   arrayBuffer(): Promise<ArrayBuffer>;
   json(): Promise<unknown>;
 }
-type BareFetch = (
+export type BareFetch = (
   url: string,
   options?: { redirect?: string; follow?: number },
 ) => Promise<BareFetchResponse>;
+
+export interface DownloadBergamotOptions {
+  maxBytes?: number;
+  fetch?: BareFetch;
+}
+
+export const MAX_BERGAMOT_ARTIFACT_BYTES = 256 * 1024 * 1024;
 
 function loadBareFetch(): BareFetch {
   try {
@@ -99,6 +108,178 @@ const BCP47_LANG_ALIASES: Record<string, string> = Object.freeze({
 
 export function normalizeBcp47Lang(lang: string): string {
   return BCP47_LANG_ALIASES[lang] || lang;
+}
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+const BARE_CRYPTO_MODULE = "bare-crypto";
+
+interface HashDigestLike {
+  update(data: Uint8Array): HashDigestLike;
+  digest(encoding: "hex"): string;
+}
+
+interface CryptoLike {
+  createHash?(algorithm: string): HashDigestLike;
+}
+
+// FIPS 180-4 SHA-256 round constants for pure-JS fallback when neither
+// bare-crypto nor node:crypto is available in the runtime.
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+  0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+  0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+  0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+  0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+  0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+  0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256HexFallback(data: Uint8Array): string {
+  const bitLen = data.length * 8;
+  const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(data);
+  padded[data.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 =
+        ((w15 >>> 7) | (w15 << 25)) ^
+        ((w15 >>> 18) | (w15 << 14)) ^
+        (w15 >>> 3);
+      const s1 =
+        ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 =
+        ((e >>> 6) | (e << 26)) ^
+        ((e >>> 11) | (e << 21)) ^
+        ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 =
+        ((a >>> 2) | (a << 30)) ^
+        ((a >>> 13) | (a << 19)) ^
+        ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((v) => v.toString(16).padStart(8, "0"))
+    .join("");
+}
+
+function tryLoadCrypto(specifier: string): CryptoLike | undefined {
+  try {
+    const loadModule: (id: string) => unknown = require;
+    const mod = loadModule(specifier) as CryptoLike | undefined;
+    if (mod && typeof mod.createHash === "function") return mod;
+  } catch {
+    // Module unavailable in this runtime; try next provider.
+  }
+  return undefined;
+}
+
+function computeSha256Hex(data: Buffer): string {
+  const cryptoMod =
+    tryLoadCrypto(BARE_CRYPTO_MODULE) ?? tryLoadCrypto("node:crypto");
+  if (cryptoMod?.createHash) {
+    return cryptoMod.createHash("sha256").update(data).digest("hex").toLowerCase();
+  }
+  return sha256HexFallback(data);
+}
+
+/**
+ * Resolves a model artifact destination path safely inside `destDir`.
+ * Rejects empty names, `.`/`..`, path separators, NUL bytes, and any resolved
+ * path escaping `path.resolve(destDir)`.
+ */
+export function resolveSafeModelDestPath(
+  destDir: string,
+  filename: string,
+): string {
+  if (
+    typeof filename !== "string" ||
+    filename.length === 0 ||
+    filename === "." ||
+    filename === ".." ||
+    filename.includes("/") ||
+    filename.includes("\\") ||
+    filename.includes("\0")
+  ) {
+    throw new Error(`Unsafe Bergamot model filename: ${JSON.stringify(filename)}`);
+  }
+
+  const barePath = path as typeof path & {
+    resolve(...paths: string[]): string;
+    sep: string;
+  };
+  const resolvedDir = barePath.resolve(destDir);
+  const resolvedDest = barePath.resolve(resolvedDir, filename);
+  const dirPrefix = resolvedDir.endsWith(barePath.sep)
+    ? resolvedDir
+    : `${resolvedDir}${barePath.sep}`;
+
+  if (!resolvedDest.startsWith(dirPrefix)) {
+    throw new Error(
+      `Resolved Bergamot model path escapes destination directory: ${filename}`,
+    );
+  }
+
+  return resolvedDest;
 }
 
 /**
@@ -163,24 +344,94 @@ function _isDownloadedFile(destPath: string): boolean {
   }
 }
 
+interface DownloadFileOptions {
+  fetch?: BareFetch;
+  maxBytes?: number;
+  expectedSha256?: string;
+}
+
+function writeFileAtomically(destPath: string, data: Buffer): void {
+  const tmpPath = `${destPath}.tmp-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  try {
+    fs.writeFileSync(tmpPath, data);
+    fs.renameSync(tmpPath, destPath);
+  } catch (error) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Best-effort cleanup of temp artifact.
+    }
+    throw error;
+  }
+}
+
 /**
  * Downloads a single file from a URL to a local path.
- * Follows redirects via bare-fetch.
+ * Follows redirects via bare-fetch, enforces `maxBytes`, validates SHA-256
+ * when `expectedSha256` is provided, and writes atomically only after checks pass.
  * Skips the fetch entirely if the file already exists with non-trivial size.
  */
-async function downloadFile(url: string, destPath: string): Promise<number> {
+async function downloadFile(
+  url: string,
+  destPath: string,
+  options?: DownloadFileOptions,
+): Promise<number> {
   if (_isDownloadedFile(destPath)) {
     return fs.statSync(destPath).size;
   }
 
-  const fetch = loadBareFetch();
+  const maxBytes = options?.maxBytes ?? MAX_BERGAMOT_ARTIFACT_BYTES;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new Error(`Invalid maxBytes limit: ${String(maxBytes)}`);
+  }
+
+  const expectedHash =
+    typeof options?.expectedSha256 === "string"
+      ? options.expectedSha256.trim().toLowerCase()
+      : undefined;
+  if (expectedHash !== undefined && expectedHash.length > 0) {
+    if (!SHA256_HEX_PATTERN.test(expectedHash)) {
+      throw new Error(
+        `Invalid expected SHA-256 hash for ${url}: ${JSON.stringify(options?.expectedSha256)}`,
+      );
+    }
+  }
+
+  const fetch = options?.fetch ?? loadBareFetch();
 
   const response = await fetch(url, { redirect: "follow", follow: 5 });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} downloading ${url}`);
   }
+
+  const declaredLengthHeader = response.headers?.get("content-length");
+  if (declaredLengthHeader && /^\d+$/.test(declaredLengthHeader.trim())) {
+    const declaredLength = Number(declaredLengthHeader.trim());
+    if (declaredLength > maxBytes) {
+      throw new Error(
+        `Artifact ${url} declares ${declaredLength} bytes, exceeding limit of ${maxBytes} bytes`,
+      );
+    }
+  }
+
   const buffer = await response.arrayBuffer();
-  fs.writeFileSync(destPath, Buffer.from(buffer));
+  if (buffer.byteLength > maxBytes) {
+    throw new Error(
+      `Artifact ${url} size ${buffer.byteLength} bytes exceeds limit of ${maxBytes} bytes`,
+    );
+  }
+
+  const data = Buffer.from(buffer);
+  if (expectedHash !== undefined && expectedHash.length > 0) {
+    const actualHash = computeSha256Hex(data);
+    if (actualHash !== expectedHash) {
+      throw new Error(
+        `SHA-256 mismatch for ${url}: expected ${expectedHash}, got ${actualHash}`,
+      );
+    }
+  }
+
+  writeFileAtomically(destPath, data);
   return buffer.byteLength;
 }
 
@@ -192,8 +443,9 @@ export async function downloadBergamotFromFirefox(
   srcLang: string,
   dstLang: string,
   destDir: string,
+  options?: DownloadBergamotOptions,
 ): Promise<string> {
-  const fetch = loadBareFetch();
+  const fetch = options?.fetch ?? loadBareFetch();
 
   console.log(
     `[bergamot-fetcher] Downloading ${srcLang}-${dstLang} from Firefox Remote Settings CDN...`,
@@ -239,7 +491,7 @@ export async function downloadBergamotFromFirefox(
     seenFilenames.add(filename);
 
     const url = `${FIREFOX_ATTACHMENT_BASE}/${att.location}`;
-    const dest = path.join(destDir, filename);
+    const dest = resolveSafeModelDestPath(destDir, filename);
 
     if (_isDownloadedFile(dest)) {
       const existingMB = fs.statSync(dest).size / 1024 / 1024;
@@ -250,7 +502,11 @@ export async function downloadBergamotFromFirefox(
     }
 
     console.log(`[bergamot-fetcher]   Downloading ${filename}...`);
-    const bytes = await downloadFile(url, dest);
+    const bytes = await downloadFile(url, dest, {
+      fetch,
+      maxBytes: options?.maxBytes,
+      expectedSha256: att.hash,
+    });
     console.log(
       `[bergamot-fetcher]   ✓ ${filename} (${(bytes / 1024 / 1024).toFixed(1)}MB)`,
     );
