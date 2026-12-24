@@ -34,6 +34,8 @@ export interface BergamotFileNames {
 export declare function normalizeBcp47Lang(lang: string): string;
 /**
  * Resolves a model artifact destination path safely inside `destDir`.
+ * Rejects empty names, `.`/`..`, path separators, NUL bytes, and any resolved
+ * path escaping `path.resolve(destDir)`.
  */
 export declare function resolveSafeModelDestPath(destDir: string, filename: string): string;
 /**

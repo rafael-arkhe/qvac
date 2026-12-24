@@ -28,34 +28,35 @@ function makeTempDir(prefix) {
 }
 
 function makeStubFetch(records, payloadsByLocation) {
-  return async (url) => {
+  return (url) => {
     if (url.includes('/translations-models/records')) {
-      return {
+      return Promise.resolve({
         ok: true,
         status: 200,
-        json: async () => ({ data: records }),
-        arrayBuffer: async () => new ArrayBuffer(0)
-      }
+        json: () => Promise.resolve({ data: records }),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0))
+      })
     }
     const loc = Object.keys(payloadsByLocation).find((k) => url.endsWith(`/${k}`))
     if (!loc) {
-      return {
+      return Promise.resolve({
         ok: false,
         status: 404,
-        json: async () => ({}),
-        arrayBuffer: async () => new ArrayBuffer(0)
-      }
+        json: () => Promise.resolve({}),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0))
+      })
     }
     const buf = payloadsByLocation[loc]
-    return {
+    return Promise.resolve({
       ok: true,
       status: 200,
       headers: {
         get: (name) => (name.toLowerCase() === 'content-length' ? String(buf.byteLength) : null)
       },
-      json: async () => ({}),
-      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength)
-    }
+      json: () => Promise.resolve({}),
+      arrayBuffer: () =>
+        Promise.resolve(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength))
+    })
   }
 }
 
