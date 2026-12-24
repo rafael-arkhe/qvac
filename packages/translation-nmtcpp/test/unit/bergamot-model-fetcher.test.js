@@ -15,6 +15,7 @@ const {
   normalizeBcp47Lang,
   getBergamotFileNames,
   resolveBergamotDestPath,
+  resolveSafeModelDestPath,
   sha256Hex,
   downloadBergamotFromFirefox,
   DEFAULT_MAX_FILE_BYTES
@@ -60,6 +61,39 @@ function makeRecordsResponse(records) {
   return makeResponse(raw)
 }
 
+function makeStubFetch(records, payloadsByLocation) {
+  return (url) => {
+    if (url.includes('/translations-models/records')) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ data: records }),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0))
+      })
+    }
+    const loc = Object.keys(payloadsByLocation).find((k) => url.endsWith(`/${k}`))
+    if (!loc) {
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        json: () => Promise.resolve({}),
+        arrayBuffer: () => Promise.resolve(new ArrayBuffer(0))
+      })
+    }
+    const buf = payloadsByLocation[loc]
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: {
+        get: (name) => (name.toLowerCase() === 'content-length' ? String(buf.byteLength) : null)
+      },
+      json: () => Promise.resolve({}),
+      arrayBuffer: () =>
+        Promise.resolve(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength))
+    })
+  }
+}
+
 test('normalizeBcp47Lang maps zh to zh-Hans for Firefox Remote Settings', (t) => {
   t.is(normalizeBcp47Lang('zh'), 'zh-Hans')
 })
@@ -84,7 +118,7 @@ test('getBergamotFileNames uses single vocab for non-CJK targets', (t) => {
   t.is(names.dstVocabName, 'vocab.enfr.spm')
 })
 
-test('resolveBergamotDestPath rejects path traversal and unsafe filenames', (t) => {
+test('resolveBergamotDestPath and resolveSafeModelDestPath reject path traversal and unsafe filenames', (t) => {
   const destDir = path.resolve('/tmp/bergamot-safe-dir')
   const unsafeNames = [
     '',
@@ -102,13 +136,21 @@ test('resolveBergamotDestPath rejects path traversal and unsafe filenames', (t) 
       () => resolveBergamotDestPath(destDir, name),
       `rejects unsafe filename: ${JSON.stringify(name)}`
     )
+    t.exception(
+      () => resolveSafeModelDestPath(destDir, name),
+      `resolveSafeModelDestPath rejects: ${JSON.stringify(name)}`
+    )
   }
 
   const safe = resolveBergamotDestPath(destDir, 'model.enfr.intgemm.alphas.bin')
   t.is(safe, path.join(destDir, 'model.enfr.intgemm.alphas.bin'))
+  t.is(
+    resolveSafeModelDestPath(destDir, 'model.enfr.intgemm.alphas.bin'),
+    path.resolve(destDir, 'model.enfr.intgemm.alphas.bin')
+  )
 })
 
-test('downloadBergamotFromFirefox rejects path traversal in record metadata without writing outside destDir', async (t) => {
+test('downloadBergamotFromFirefox rejects path traversal and absolute filenames without writing outside destDir', async (t) => {
   const root = makeTempDir('bergamot-traversal')
   const destDir = path.join(root, 'models')
   const escapedTarget = path.join(root, 'pwned.bin')
@@ -145,6 +187,25 @@ test('downloadBergamotFromFirefox rejects path traversal in record metadata with
     )
     t.is(downloadCalls, 0, 'does not fetch attachment when filename is unsafe')
     t.absent(fs.existsSync(escapedTarget), 'no file written outside destDir')
+
+    for (const badName of ['../escape.bin', '/etc/passwd']) {
+      const fetch = makeStubFetch(
+        [
+          {
+            fromLang: 'en',
+            toLang: 'fr',
+            name: badName,
+            attachment: { location: 'attachments/model.bin', filename: badName }
+          }
+        ],
+        { 'attachments/model.bin': payload }
+      )
+      await t.exception(
+        () => downloadBergamotFromFirefox('en', 'fr', destDir, { fetch }),
+        `rejects malicious filename ${badName}`
+      )
+      t.absent(fs.existsSync(path.join(root, 'escape.bin')), 'did not write outside destDir')
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -254,7 +315,7 @@ test('downloadBergamotFromFirefox fails closed when attachment hash is missing o
   }
 })
 
-test('downloadBergamotFromFirefox enforces maxFileBytes cap on metadata, headers, and body', async (t) => {
+test('downloadBergamotFromFirefox enforces maxFileBytes and maxBytes cap on metadata, headers, and body', async (t) => {
   const root = makeTempDir('bergamot-cap')
   const destDir = path.join(root, 'models')
   const oversized = makePayload(0x33, 4096)
@@ -362,6 +423,29 @@ test('downloadBergamotFromFirefox enforces maxFileBytes cap on metadata, headers
       /exceeds|limit|maxFileBytes/i,
       'rejects downloaded payload exceeding maxFileBytes'
     )
+
+    const maxBytesFetch = makeStubFetch(
+      [
+        {
+          fromLang: 'en',
+          toLang: 'fr',
+          name: 'model.enfr.intgemm.alphas.bin',
+          attachment: {
+            location: 'attachments/model.bin',
+            filename: 'model.enfr.intgemm.alphas.bin',
+            hash: sha256Hex(oversized)
+          }
+        }
+      ],
+      { 'attachments/model.bin': oversized }
+    )
+    await t.exception(
+      () =>
+        downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: maxBytesFetch, maxBytes: 1024 }),
+      /exceeds|limit|maxFileBytes/i,
+      'rejects oversized artifact via maxBytes alias'
+    )
+
     t.absent(
       fs.existsSync(path.join(destDir, 'model.enfr.intgemm.alphas.bin')),
       'oversized file is not written to disk'
@@ -371,7 +455,7 @@ test('downloadBergamotFromFirefox enforces maxFileBytes cap on metadata, headers
   }
 })
 
-test('downloadBergamotFromFirefox verifies SHA-256 and writes valid files within maxFileBytes', async (t) => {
+test('downloadBergamotFromFirefox verifies SHA-256 and writes valid files atomically within maxFileBytes', async (t) => {
   const root = makeTempDir('bergamot-valid')
   const destDir = path.join(root, 'models')
   const modelBytes = makePayload(0x61, 2048)
@@ -381,6 +465,11 @@ test('downloadBergamotFromFirefox verifies SHA-256 and writes valid files within
     const modelHash = sha256Hex(modelBytes)
     const vocabHash = sha256Hex(vocabBytes)
     t.is(modelHash.length, 64, 'sha256Hex returns 64-char hex digest')
+    t.is(
+      sha256Hex(Buffer.from('abc')),
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      'sha256Hex matches FIPS 180-4 test vector'
+    )
 
     const mockFetch = (url) => {
       if (url.includes('/records')) {

@@ -2,33 +2,42 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
-  PluginActionGateDeniedError,
-  computePluginActionReceiptHash,
-  createPluginActionGate,
-  hashActionPayload,
-  type PluginActionReceipt
+  AGENCY_LEVEL,
+  ActionGateDeniedError,
+  canonicalStringify,
+  createActionGate,
+  executeWithActionGate,
+  verifyActionReceipt,
+  type ActionGateProtocol,
+  type ActionReceipt,
+  type AgencyThresholdPolicy
 } from '../src/action-gate.ts'
 
-test('createPluginActionGate executes allowed action and emits a verifiable receipt', async () => {
-  const emitted: PluginActionReceipt[] = []
-  let tick = 1_700_000_000_000
-  const gate = createPluginActionGate({
-    plugin: 'openclaw',
-    onReceipt: (receipt) => emitted.push(receipt),
-    now: () => {
-      const current = tick
-      tick += 25
-      return current
-    }
+const TEST_POLICY: AgencyThresholdPolicy = Object.freeze({
+  policyId: 'qvac.test.action-gate.v1',
+  maxAgencyLevel: AGENCY_LEVEL.ACT,
+  operationLevels: Object.freeze({
+    'plugin.observe': AGENCY_LEVEL.OBSERVE,
+    'plugin.infer': AGENCY_LEVEL.INFER,
+    'plugin.act': AGENCY_LEVEL.ACT,
+    'plugin.mutate': AGENCY_LEVEL.MUTATE
+  }),
+  defaultUnknownActionLevel: AGENCY_LEVEL.PRIVILEGED,
+  requireValidContext: true
+})
+
+test('createActionGate executes allowed action and emits a verifiable canonical ActionReceipt', async () => {
+  const emitted: ActionReceipt[] = []
+  const gate = createActionGate(TEST_POLICY, {
+    onReceipt: (receipt) => emitted.push(receipt)
   })
 
-  const inputHash = hashActionPayload({ model: 'qwen3.5-9b' })
   const { result, receipt } = await gate.execute(
     {
-      plugin: 'openclaw',
-      action: 'runtime.prepareAuth',
-      target: 'qvac',
-      inputHash
+      action: 'plugin.infer',
+      origin: 'plugin:openclaw',
+      actorId: 'test-actor',
+      metadata: { model: 'qwen3.5-9b' }
     },
     () => ({ ok: true })
   )
@@ -36,40 +45,34 @@ test('createPluginActionGate executes allowed action and emits a verifiable rece
   assert.deepEqual(result, { ok: true })
   assert.equal(emitted.length, 1)
   assert.deepEqual(gate.getReceipts(), emitted)
-  assert.equal(receipt.receiptVersion, '1')
-  assert.equal(receipt.plugin, 'openclaw')
-  assert.equal(receipt.action, 'runtime.prepareAuth')
-  assert.equal(receipt.target, 'qvac')
-  assert.equal(receipt.verdict, 'ALLOWED')
-  assert.equal(receipt.outcome, 'ok')
-  assert.equal(receipt.inputHash, inputHash)
-  assert.equal(receipt.outputHash, hashActionPayload({ ok: true }))
-  assert.equal(receipt.durationMs, 25)
-
-  const { receiptHash, ...body } = receipt
-  assert.equal(receiptHash, computePluginActionReceiptHash(body))
+  assert.equal(receipt.version, '1')
+  assert.equal(receipt.policyId, TEST_POLICY.policyId)
+  assert.equal(receipt.decision, 'allow')
+  assert.equal(receipt.reason, 'ALLOWED')
+  assert.equal(receipt.action, 'plugin.infer')
+  assert.equal(receipt.origin, 'plugin:openclaw')
+  assert.equal(receipt.actorId, 'test-actor')
+  assert.equal(receipt.agencyLevel, AGENCY_LEVEL.INFER)
+  assert.equal(receipt.maxAgencyLevel, AGENCY_LEVEL.ACT)
+  assert.equal(verifyActionReceipt(receipt), true)
+  assert.equal(verifyActionReceipt({ ...receipt, decision: 'deny' }), false)
 })
 
-test('createPluginActionGate fails closed on policy denial without invoking target', async () => {
+test('createActionGate fails closed when agencyLevel exceeds AgencyThreshold without invoking target', async () => {
   let invoked = false
-  const emitted: PluginActionReceipt[] = []
-  const gate = createPluginActionGate({
-    plugin: 'opencode',
-    evaluate: () => ({
-      verdict: 'REJECTED_POLICY',
-      policyId: 'deny-completions',
-      reason: 'blocked by policy'
-    }),
-    onReceipt: (receipt) => emitted.push(receipt)
-  })
+  const emitted: ActionReceipt[] = []
+  const gate = createActionGate(
+    { ...TEST_POLICY, maxAgencyLevel: AGENCY_LEVEL.INFER },
+    { onReceipt: (receipt) => emitted.push(receipt) }
+  )
 
   await assert.rejects(
     () =>
       gate.execute(
         {
-          plugin: 'opencode',
-          action: 'proxy.chatCompletions',
-          inputHash: hashActionPayload({ prompt: 'hello' })
+          action: 'plugin.act',
+          origin: 'plugin:opencode',
+          actorId: 'test-actor'
         },
         () => {
           invoked = true
@@ -77,114 +80,155 @@ test('createPluginActionGate fails closed on policy denial without invoking targ
         }
       ),
     (err: unknown) => {
-      assert.ok(err instanceof PluginActionGateDeniedError)
-      assert.equal(err.verdict, 'REJECTED_POLICY')
-      assert.equal(err.policyId, 'deny-completions')
-      assert.equal(err.receipt.outcome, 'blocked')
+      assert.ok(err instanceof ActionGateDeniedError)
+      assert.equal(err.code, 'ACTION_GATE_DENIED')
+      assert.equal(err.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+      assert.equal(err.receipt.decision, 'deny')
+      assert.equal(err.receipt.agencyLevel, AGENCY_LEVEL.ACT)
+      assert.equal(err.receipt.maxAgencyLevel, AGENCY_LEVEL.INFER)
+      assert.equal(verifyActionReceipt(err.receipt), true)
       return true
     }
   )
 
   assert.equal(invoked, false)
   assert.equal(emitted.length, 1)
-  assert.equal(emitted[0]?.outcome, 'blocked')
-  assert.equal(emitted[0]?.verdict, 'REJECTED_POLICY')
+  assert.equal(emitted[0]?.decision, 'deny')
+  assert.equal(emitted[0]?.reason, 'AGENCY_THRESHOLD_EXCEEDED')
 })
 
-test('createPluginActionGate fails closed with REJECTED_INDETERMINATE when evaluator throws', async () => {
+test('createActionGate fails closed on invalid context and unknown action', async () => {
   let invoked = false
-  const gate = createPluginActionGate({
-    plugin: 'openclaw',
-    evaluate: () => {
+  const gate = createActionGate(TEST_POLICY)
+
+  await assert.rejects(
+    () =>
+      gate.execute(
+        {
+          action: 'plugin.observe',
+          origin: '',
+          actorId: '   '
+        },
+        () => {
+          invoked = true
+          return 'never'
+        }
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ActionGateDeniedError)
+      assert.equal(err.reason, 'INVALID_CONTEXT')
+      assert.equal(verifyActionReceipt(err.receipt), true)
+      return true
+    }
+  )
+
+  await assert.rejects(
+    () =>
+      gate.execute(
+        {
+          action: 'plugin.unregistered',
+          origin: 'plugin:openclaw',
+          actorId: 'test-actor'
+        },
+        () => {
+          invoked = true
+          return 'never'
+        }
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ActionGateDeniedError)
+      assert.equal(err.reason, 'UNKNOWN_ACTION')
+      assert.equal(verifyActionReceipt(err.receipt), true)
+      return true
+    }
+  )
+
+  assert.equal(invoked, false)
+})
+
+test('executeWithActionGate fails closed with GATE_ERROR when custom gate throws or forges a receipt', async () => {
+  let invoked = false
+  const emitted: ActionReceipt[] = []
+
+  const throwingGate: ActionGateProtocol = {
+    policy: TEST_POLICY,
+    evaluate() {
       throw new Error('policy engine unavailable')
-    }
-  })
+    },
+    verifyReceipt: verifyActionReceipt
+  }
 
   await assert.rejects(
     () =>
-      gate.execute(
-        {
-          plugin: 'openclaw',
-          action: 'auth.setup',
-          inputHash: hashActionPayload({})
-        },
+      executeWithActionGate(
+        throwingGate,
+        { action: 'plugin.observe', origin: 'plugin:openclaw', actorId: 'test-actor' },
         () => {
           invoked = true
           return 'never'
-        }
+        },
+        (receipt) => emitted.push(receipt)
       ),
     (err: unknown) => {
-      assert.ok(err instanceof PluginActionGateDeniedError)
-      assert.equal(err.verdict, 'REJECTED_INDETERMINATE')
+      assert.ok(err instanceof ActionGateDeniedError)
+      assert.equal(err.reason, 'GATE_ERROR')
       assert.match(err.message, /FAIL_CLOSED/)
+      assert.equal(verifyActionReceipt(err.receipt), true)
       return true
     }
   )
 
-  assert.equal(invoked, false)
-  assert.equal(gate.getReceipts().length, 1)
-  assert.equal(gate.getReceipts()[0]?.verdict, 'REJECTED_INDETERMINATE')
-  assert.equal(gate.getReceipts()[0]?.outcome, 'blocked')
-})
-
-test('createPluginActionGate fails closed on plugin boundary mismatch', async () => {
-  let invoked = false
-  const gate = createPluginActionGate({ plugin: 'openclaw' })
+  const forgedGate: ActionGateProtocol = {
+    policy: TEST_POLICY,
+    evaluate() {
+      return {
+        allowed: true,
+        reason: 'ALLOWED',
+        receipt: {
+          version: '1',
+          receiptId: 'forged-1',
+          issuedAt: new Date().toISOString(),
+          policyId: TEST_POLICY.policyId,
+          decision: 'allow',
+          reason: 'ALLOWED',
+          action: 'plugin.observe',
+          origin: 'plugin:openclaw',
+          actorId: 'test-actor',
+          agencyLevel: 0,
+          maxAgencyLevel: 2,
+          contextDigest: '0'.repeat(64),
+          receiptHash: 'f'.repeat(64)
+        }
+      }
+    },
+    verifyReceipt: verifyActionReceipt
+  }
 
   await assert.rejects(
     () =>
-      gate.execute(
-        {
-          plugin: 'opencode',
-          action: 'proxy.request',
-          inputHash: hashActionPayload({})
-        },
+      executeWithActionGate(
+        forgedGate,
+        { action: 'plugin.observe', origin: 'plugin:openclaw', actorId: 'test-actor' },
         () => {
           invoked = true
           return 'never'
-        }
+        },
+        (receipt) => emitted.push(receipt)
       ),
     (err: unknown) => {
-      assert.ok(err instanceof PluginActionGateDeniedError)
-      assert.equal(err.verdict, 'REJECTED_POLICY')
-      assert.equal(err.policyId, 'plugin-boundary')
+      assert.ok(err instanceof ActionGateDeniedError)
+      assert.equal(err.reason, 'GATE_ERROR')
+      assert.equal(verifyActionReceipt(err.receipt), true)
       return true
     }
   )
 
   assert.equal(invoked, false)
+  assert.equal(emitted.length, 2)
 })
 
-test('createPluginActionGate emits an error receipt when the underlying invocation throws', async () => {
-  const emitted: PluginActionReceipt[] = []
-  const gate = createPluginActionGate({
-    plugin: 'opencode',
-    onReceipt: (receipt) => emitted.push(receipt)
-  })
-
-  await assert.rejects(
-    () =>
-      gate.execute(
-        {
-          plugin: 'opencode',
-          action: 'host.startManagedServe',
-          inputHash: hashActionPayload({ model: 'qwen3.5-9b' })
-        },
-        () => {
-          throw new Error('serve crashed')
-        }
-      ),
-    /serve crashed/
-  )
-
-  assert.equal(emitted.length, 1)
-  assert.equal(emitted[0]?.verdict, 'ALLOWED')
-  assert.equal(emitted[0]?.outcome, 'error')
-  assert.equal(emitted[0]?.reason, 'serve crashed')
-})
-
-test('hashActionPayload is deterministic across object key orderings', () => {
-  const a = hashActionPayload({ b: 2, a: { y: true, x: 'ok' } })
-  const b = hashActionPayload({ a: { x: 'ok', y: true }, b: 2 })
+test('canonicalStringify is deterministic across object key orderings', () => {
+  const a = canonicalStringify({ b: 2, a: { y: true, x: 'ok' } })
+  const b = canonicalStringify({ a: { x: 'ok', y: true }, b: 2 })
   assert.equal(a, b)
 })

@@ -332,3 +332,48 @@ export type { ProfilerRuntimeOptions, ProfilerExport } from '@/profiling/index'
 export type { RpcServerProvider, RpcServerHandle } from '@/schemas/rpc-server'
 
 export { getRpcDeviceMap, type RpcDeviceMapping } from '@/rpc/device-map'
+
+// Fail-closed ActionGate protocol, policy defaults, and verifiable receipt helpers.
+export {
+  AGENCY_LEVEL,
+  ActionGateDeniedError,
+  DEFAULT_AGENCY_THRESHOLD_POLICY,
+  DEFAULT_OPERATION_AGENCY_LEVELS,
+  canonicalStringify,
+  computeContextDigest,
+  computeReceiptHash,
+  createActionGate,
+  createActionReceipt,
+  verifyActionReceipt,
+  type ActionContext,
+  type ActionGateProtocol,
+  type ActionGateReason,
+  type ActionReceipt,
+  type AgencyLevel,
+  type AgencyThresholdPolicy,
+  type GateDecision
+} from '@/action-gate'
+
+export {
+  REGISTRY_PROTOCOL_VERSION,
+  ENFORCEMENT_MODE_FAIL_CLOSED,
+  REGISTRY_PROTOCOL_ERROR_CODES,
+  RegistryProtocolError,
+  canonicalizeMetadata,
+  computeCanonicalMetadataDigest,
+  validateModelProvenance,
+  validateAllowedInterface,
+  FailClosedModelRegistry,
+  createFailClosedModelRegistry,
+  modelProvenanceRegistry,
+  type RegistryProtocolErrorCode,
+  type ModelProvenanceRecord,
+  type AllowedInterfacePolicy,
+  type CanonicalFitProjectionRow,
+  type CanonicalFitBuftOverride,
+  type CanonicalFitPlan,
+  type CanonicalModelFitMetadata,
+  type ModelRegistryRegistrationRecord,
+  type CanonicalizedModelRecord,
+  type ModelRegistryProtocol
+} from '@/registry-protocol'

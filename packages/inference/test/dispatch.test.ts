@@ -3,7 +3,24 @@ import env from 'bare-env'
 import fs from 'bare-fs'
 import os from 'bare-os'
 import path from 'bare-path'
-import { send, stream, close } from '@/dispatch'
+import {
+  send,
+  stream,
+  close,
+  setActionGate,
+  resetActionGate,
+  getLastActionReceipt,
+  clearActionReceipts
+} from '@/dispatch'
+import {
+  AGENCY_LEVEL,
+  ActionGateDeniedError,
+  DEFAULT_AGENCY_THRESHOLD_POLICY,
+  createActionGate,
+  verifyActionReceipt,
+  type ActionGateProtocol,
+  type ActionReceipt
+} from '@/action-gate'
 import { loadModel } from '@/api/load-model'
 import { registerPlugin, clearPlugins } from '@/plugins'
 import { ModelType } from '@/schemas'
@@ -404,6 +421,144 @@ test('a transport abort before the request begins keeps its work from running', 
     t.is(seen.started, 0, 'the handler never ran')
   } finally {
     unregisterModel('transport-cancel-model')
+    await close()
+    clearPlugins()
+  }
+})
+
+test('ActionGate emits a verifiable allow receipt for dispatched requests within threshold', async function (t) {
+  clearPlugins()
+  clearActionReceipts()
+  resetActionGate()
+  registerPlugin(makeFakePlugin(ModelType.llamacppCompletion))
+  const received: ActionReceipt[] = []
+  try {
+    const response = await send(fakeRequest('heartbeat'), {
+      onActionReceipt: (receipt) => received.push(receipt)
+    })
+    t.is(response.type, 'heartbeat')
+    t.is(received.length, 1, 'callback received one receipt')
+    const receipt = received[0]!
+    t.is(receipt.decision, 'allow')
+    t.is(receipt.reason, 'ALLOWED')
+    t.is(receipt.action, 'heartbeat')
+    t.is(receipt.agencyLevel, AGENCY_LEVEL.OBSERVE)
+    t.ok(verifyActionReceipt(receipt), 'allow receipt passes cryptographic verification')
+    t.is(getLastActionReceipt()?.receiptHash, receipt.receiptHash)
+    t.absent(
+      verifyActionReceipt({ ...receipt, action: 'deleteCache' }),
+      'tampered receipt fails verification'
+    )
+  } finally {
+    resetActionGate()
+    clearActionReceipts()
+    await close()
+    clearPlugins()
+  }
+})
+
+test('ActionGate blocks actions exceeding AgencyThreshold fail-closed with verifiable denial receipt', async function (t) {
+  const seen = registerWaitingPlugin()
+  clearActionReceipts()
+  const strictGate = createActionGate({
+    ...DEFAULT_AGENCY_THRESHOLD_POLICY,
+    policyId: 'test.strict.v1',
+    maxAgencyLevel: AGENCY_LEVEL.OBSERVE
+  })
+  setActionGate(strictGate)
+  try {
+    let caught: unknown
+    try {
+      await send(waitInvoke('blocked-by-threshold'))
+    } catch (error) {
+      caught = error
+    }
+    t.ok(caught instanceof ActionGateDeniedError, 'throws ActionGateDeniedError')
+    const denied = caught as ActionGateDeniedError
+    t.is(denied.decision.allowed, false)
+    t.is(denied.decision.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+    t.is(denied.receipt.decision, 'deny')
+    t.is(denied.receipt.agencyLevel, AGENCY_LEVEL.INFER)
+    t.is(denied.receipt.maxAgencyLevel, AGENCY_LEVEL.OBSERVE)
+    t.ok(verifyActionReceipt(denied.receipt), 'denial receipt passes cryptographic verification')
+    t.is(seen.started, 0, 'blocked handler never executed')
+  } finally {
+    resetActionGate()
+    clearActionReceipts()
+    unregisterModel('transport-cancel-model')
+    await close()
+    clearPlugins()
+  }
+})
+
+test('ActionGate blocks invalid or missing context fail-closed with denial receipt', async function (t) {
+  clearPlugins()
+  clearActionReceipts()
+  resetActionGate()
+  registerPlugin(makeFakePlugin(ModelType.llamacppCompletion))
+  try {
+    let caught: unknown
+    try {
+      await send(fakeRequest('heartbeat'), {
+        actionContext: { actorId: '   ', origin: '' }
+      })
+    } catch (error) {
+      caught = error
+    }
+    t.ok(caught instanceof ActionGateDeniedError, 'invalid context is rejected')
+    const denied = caught as ActionGateDeniedError
+    t.is(denied.decision.reason, 'INVALID_CONTEXT')
+    t.is(denied.receipt.decision, 'deny')
+    t.ok(verifyActionReceipt(denied.receipt), 'denial receipt is verifiable')
+  } finally {
+    resetActionGate()
+    clearActionReceipts()
+    await close()
+    clearPlugins()
+  }
+})
+
+test('dispatch fails closed if a custom ActionGate returns a forged or unverifiable receipt', async function (t) {
+  clearPlugins()
+  clearActionReceipts()
+  registerPlugin(makeFakePlugin(ModelType.llamacppCompletion))
+  const forgedGate: ActionGateProtocol = {
+    policy: DEFAULT_AGENCY_THRESHOLD_POLICY,
+    evaluate: () => ({
+      allowed: true,
+      reason: 'ALLOWED',
+      receipt: {
+        version: '1',
+        receiptId: 'forged',
+        issuedAt: new Date().toISOString(),
+        policyId: 'forged',
+        decision: 'allow',
+        reason: 'ALLOWED',
+        action: 'heartbeat',
+        origin: 'forged',
+        actorId: 'forged',
+        agencyLevel: 0,
+        maxAgencyLevel: 3,
+        contextDigest: '0'.repeat(64),
+        receiptHash: '0'.repeat(64)
+      }
+    }),
+    verifyReceipt: () => true
+  }
+  try {
+    let caught: unknown
+    try {
+      await send(fakeRequest('heartbeat'), { actionGate: forgedGate })
+    } catch (error) {
+      caught = error
+    }
+    t.ok(caught instanceof ActionGateDeniedError, 'forged receipt is denied fail-closed')
+    const denied = caught as ActionGateDeniedError
+    t.is(denied.decision.reason, 'GATE_ERROR')
+    t.ok(verifyActionReceipt(denied.receipt), 'fallback denial receipt is cryptographically valid')
+  } finally {
+    resetActionGate()
+    clearActionReceipts()
     await close()
     clearPlugins()
   }

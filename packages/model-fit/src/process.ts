@@ -343,3 +343,192 @@ export function parseFitProcessResponse (value: unknown): FitProcessResponse {
 export function resolveFitProcessRunnerPath (): string {
   return require.resolve('./process-runner.js')
 }
+
+export const CANONICAL_FIT_METADATA_SCHEMA_VERSION = 1 as const
+
+export interface CanonicalFitProjectionRow {
+  name: string
+  totalBytes: number
+  freeBytes: number
+  marginBytes: number
+  modelBytes: number
+  contextBytes: number
+  computeBytes: number
+}
+
+export interface CanonicalFitBuftOverride {
+  pattern: string
+  bufferType: string
+}
+
+export interface CanonicalFitPlan {
+  nGpuLayers: number
+  nCtx: number
+  nBatch: number
+  nUbatch: number
+  tensorSplit: number[]
+  buftOverrides: CanonicalFitBuftOverride[]
+  splitMode: number
+  mainGpu: number
+  typeK: number
+  typeV: number
+  flashAttnType: number
+}
+
+export interface CanonicalModelFitMetadata {
+  schemaVersion: typeof CANONICAL_FIT_METADATA_SCHEMA_VERSION
+  status: 0 | 1 | 2
+  fits: boolean
+  reason: string
+  deviceInventory: {
+    maxDevices: number
+    nDevices: number
+    nGpuDevices: number
+    projection?: CanonicalFitProjectionRow[]
+  }
+  plan?: CanonicalFitPlan
+}
+
+export interface CanonicalModelFitEnvelope {
+  fitMetadata: CanonicalModelFitMetadata
+  canonicalJson: string
+}
+
+function serializeCanonicalFitValue (value: unknown, seen: Set<object>): string {
+  if (value === null) return 'null'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new TypeError('Canonical fit metadata cannot contain non-finite numbers')
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value)
+  }
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new TypeError('Canonical fit metadata cannot contain circular references')
+    }
+    seen.add(value)
+    const items = value.map(item => {
+      if (item === undefined) {
+        throw new TypeError('Canonical fit metadata arrays cannot contain undefined')
+      }
+      return serializeCanonicalFitValue(item, seen)
+    })
+    seen.delete(value)
+    return `[${items.join(',')}]`
+  }
+  if (typeof value === 'object') {
+    const proto: unknown = Object.getPrototypeOf(value)
+    if (proto !== Object.prototype && proto !== null) {
+      throw new TypeError('Canonical fit metadata only supports plain objects')
+    }
+    if (seen.has(value)) {
+      throw new TypeError('Canonical fit metadata cannot contain circular references')
+    }
+    seen.add(value)
+    const record = value as Record<string, unknown>
+    const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    const entries: string[] = []
+    for (const key of keys) {
+      const entryValue = record[key]
+      if (entryValue === undefined) continue
+      entries.push(`${JSON.stringify(key)}:${serializeCanonicalFitValue(entryValue, seen)}`)
+    }
+    seen.delete(value)
+    return `{${entries.join(',')}}`
+  }
+  throw new TypeError(`Canonical fit metadata does not support value of type ${typeof value}`)
+}
+
+/**
+ * Deterministic canonical JSON serialization for fit metadata values.
+ * Object keys are sorted lexicographically by UTF-16 code unit, `-0` is
+ * normalized to `0`, and non-finite numbers or non-plain objects fail closed.
+ */
+export function canonicalizeFitMetadata (value: unknown): string {
+  if (value === undefined) {
+    throw new TypeError('Canonical fit metadata value is required')
+  }
+  return serializeCanonicalFitValue(value, new Set())
+}
+
+/**
+ * Converts a validated `FitResult` or `FitLlamaResult` into the canonical
+ * `registry-server` fit metadata representation.
+ */
+export function toCanonicalRegistryFitMetadata (
+  result: FitLlamaResult
+): CanonicalModelFitMetadata {
+  assertFitLlamaResult(result)
+
+  const deviceInventory: CanonicalModelFitMetadata['deviceInventory'] = {
+    maxDevices: result.maxDevices,
+    nDevices: result.nDevices,
+    nGpuDevices: result.nGpuDevices
+  }
+  if (result.projection !== undefined) {
+    deviceInventory.projection = result.projection.map(row => ({
+      name: row.name,
+      totalBytes: row.totalBytes,
+      freeBytes: row.freeBytes,
+      marginBytes: row.marginBytes,
+      modelBytes: row.modelBytes,
+      contextBytes: row.contextBytes,
+      computeBytes: row.computeBytes
+    }))
+  }
+
+  const canonical: CanonicalModelFitMetadata = {
+    schemaVersion: CANONICAL_FIT_METADATA_SCHEMA_VERSION,
+    status: result.status,
+    fits: result.fits,
+    reason: result.reason,
+    deviceInventory
+  }
+
+  if (result.status === 0) {
+    canonical.plan = {
+      nGpuLayers: result.nGpuLayers,
+      nCtx: result.nCtx,
+      nBatch: result.nBatch,
+      nUbatch: result.nUbatch,
+      tensorSplit: [...result.tensorSplit],
+      buftOverrides: [...result.buftOverrides]
+        .map(override => ({
+          pattern: override.pattern,
+          bufferType: override.bufferType
+        }))
+        .sort((a, b) =>
+          a.pattern < b.pattern
+            ? -1
+            : a.pattern > b.pattern
+              ? 1
+              : a.bufferType < b.bufferType
+                ? -1
+                : a.bufferType > b.bufferType
+                  ? 1
+                  : 0
+        ),
+      splitMode: result.splitMode,
+      mainGpu: result.mainGpu,
+      typeK: result.typeK,
+      typeV: result.typeV,
+      flashAttnType: result.flashAttnType
+    }
+  }
+
+  return canonical
+}
+
+/**
+ * Produces the canonical `registry-server` fit metadata object alongside its
+ * deterministic canonical JSON encoding.
+ */
+export function formatRegistryFitMetadata (result: FitLlamaResult): CanonicalModelFitEnvelope {
+  const fitMetadata = toCanonicalRegistryFitMetadata(result)
+  return {
+    fitMetadata,
+    canonicalJson: canonicalizeFitMetadata(fitMetadata)
+  }
+}

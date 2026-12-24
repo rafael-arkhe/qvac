@@ -35,6 +35,14 @@ const { parseCanonicalSource, resolveS3Bucket } = require('./source-helpers')
 const { isGGUFSource, isFirstShard, extractGGUFMetadata } = require('./gguf-helpers')
 const { writeFitBlob, supportsFitBlob } = require('./fit-blob')
 const { addModelRequestSchema } = require('./model-schema')
+const {
+  failClosedAddModelRequestSchema,
+  validateModelProvenance,
+  validateAllowedInterface,
+  normalizeFitMetadataForRegistry,
+  canonicalizeMetadata,
+  computeCanonicalMetadataDigest
+} = require('./registry-protocol')
 const { ZodError } = require('zod')
 
 const DISPATCH_PUT_MODEL = `@${QVAC_MAIN_REGISTRY}/put-model`
@@ -64,6 +72,7 @@ class RegistryService extends ReadyResource {
     this.storagePath = opts.storagePath || this.config.getRegistryStorage?.() || null
     this._statfs = opts.statfs || fsPromises.statfs
     this.skipStorageCheck = opts.skipStorageCheck ?? false
+    this.requireProvenance = opts.requireProvenance !== false
     this.clearAfterReseed = opts.clearAfterReseed ?? false
     this.reseedProgressTimeout = opts.reseedProgressTimeout
     this.compactionIntervalMs = opts.compactionIntervalMs ?? 60 * 60 * 1000
@@ -797,9 +806,12 @@ class RegistryService extends ReadyResource {
     }
   }
 
-  _validateAddModelRequest(entry) {
+  _validateAddModelRequest(entry, opts = {}) {
+    const schemaToUse = this.requireProvenance
+      ? failClosedAddModelRequestSchema
+      : addModelRequestSchema
     try {
-      addModelRequestSchema.parse(entry)
+      schemaToUse.parse(entry)
     } catch (err) {
       if (err instanceof ZodError) {
         const issues = err.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
@@ -808,10 +820,40 @@ class RegistryService extends ReadyResource {
       }
       throw err
     }
+
+    if (this.requireProvenance || entry.provenance !== undefined) {
+      validateModelProvenance(entry.provenance)
+    }
+
+    if (
+      this.requireProvenance ||
+      entry.allowed_interface !== undefined ||
+      entry.allowedInterfacePolicy !== undefined
+    ) {
+      const policyOrAllowed = entry.allowedInterfacePolicy || entry.allowed_interface
+      validateAllowedInterface(entry.allowed_interface, policyOrAllowed)
+      if (opts.expectedInterface !== undefined) {
+        validateAllowedInterface(opts.expectedInterface, policyOrAllowed)
+      }
+    }
+
+    if (entry.fitMetadata !== undefined) {
+      normalizeFitMetadataForRegistry(entry.fitMetadata)
+    }
+  }
+
+  validateModelForLoad(modelEntry, requestedInterface) {
+    if (!modelEntry || typeof modelEntry !== 'object') {
+      throw new TypeError('Model entry is required for fail-closed load verification')
+    }
+    const provenance = validateModelProvenance(modelEntry.provenance)
+    const policyOrAllowed = modelEntry.allowedInterfacePolicy || modelEntry.allowed_interface
+    const allowedInterface = validateAllowedInterface(requestedInterface, policyOrAllowed)
+    return { provenance, allowed_interface: allowedInterface }
   }
 
   async addModel(modelEntry, opts = {}) {
-    this._validateAddModelRequest(modelEntry)
+    this._validateAddModelRequest(modelEntry, opts)
 
     await this._ensureLicense(modelEntry.licenseId)
 
@@ -1315,6 +1357,40 @@ class RegistryService extends ReadyResource {
     if (request.deprecationReason) {
       entry.deprecationReason = request.deprecationReason
     }
+
+    if (request.provenance !== undefined) {
+      entry.provenance = validateModelProvenance(request.provenance)
+    }
+    if (request.allowed_interface !== undefined) {
+      entry.allowed_interface = request.allowed_interface
+    }
+    if (request.allowedInterfacePolicy !== undefined) {
+      entry.allowedInterfacePolicy = request.allowedInterfacePolicy
+    }
+    if (request.fitMetadata !== undefined) {
+      entry.fitMetadata = normalizeFitMetadataForRegistry(request.fitMetadata).fitMetadata
+    }
+
+    const canonicalPayload = {
+      path: entry.path,
+      source: entry.source,
+      engine: entry.engine,
+      licenseId: entry.licenseId,
+      quantization: entry.quantization,
+      params: entry.params,
+      description: entry.description,
+      notes: entry.notes,
+      tags: [...entry.tags].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      sha256: entry.blobBinding.sha256,
+      ...(entry.provenance ? { provenance: entry.provenance } : {}),
+      ...(entry.allowed_interface ? { allowed_interface: entry.allowed_interface } : {}),
+      ...(entry.allowedInterfacePolicy
+        ? { allowedInterfacePolicy: entry.allowedInterfacePolicy }
+        : {}),
+      ...(entry.fitMetadata ? { fitMetadata: entry.fitMetadata } : {})
+    }
+    entry.canonicalMetadata = canonicalizeMetadata(canonicalPayload)
+    entry.metadataDigestSha256 = computeCanonicalMetadataDigest(entry.canonicalMetadata)
 
     return entry
   }
