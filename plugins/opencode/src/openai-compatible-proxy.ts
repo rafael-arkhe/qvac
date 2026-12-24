@@ -73,6 +73,8 @@ export interface Upstream {
   readonly port: string
 }
 
+export const DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+
 export interface ProxyOptions {
   // Credential the proxy demands from OpenCode. It is not the managed serve key.
   readonly proxyToken: string
@@ -86,6 +88,7 @@ export interface ProxyOptions {
   // after the proxy is already listening.
   readonly getImageInput: () => ImageInput
   readonly upstreamTimeoutMs: number
+  readonly maxRequestBodyBytes?: number | undefined
   readonly logger: HostLogger
   readonly actionGate?: ActionGateProtocol | undefined
   readonly maxAgencyLevel?: number | undefined
@@ -290,12 +293,39 @@ const UNAUTHORIZED: ProxyError = {
   code: 'invalid_api_key'
 }
 
+const PAYLOAD_TOO_LARGE: ProxyError = {
+  message: 'Request body exceeds maximum allowed size.',
+  type: 'invalid_request_error',
+  code: 'payload_too_large'
+}
+
 function rejectUnauthorized(req: IncomingMessage, res: ServerResponse, logger: HostLogger): void {
   logger.trace(`401 ${req.method ?? '?'} ${req.url ?? '?'}`)
   writeProxyError(res, 401, UNAUTHORIZED)
   // Discard whatever body is still in flight instead of collecting it: a caller
   // we have already refused must not be able to size an allocation here.
   req.resume()
+}
+
+function rejectPayloadTooLarge(
+  req: IncomingMessage,
+  res: ServerResponse,
+  logger: HostLogger
+): void {
+  logger.trace(`413 ${req.method ?? '?'} ${req.url ?? '?'}`)
+  req.pause()
+  if (res.headersSent) {
+    res.destroy()
+    req.destroy()
+    return
+  }
+  res.writeHead(413, {
+    'content-type': 'application/json',
+    connection: 'close'
+  })
+  res.end(JSON.stringify({ error: PAYLOAD_TOO_LARGE }), () => {
+    req.destroy()
+  })
 }
 
 async function forwardToUpstream(
@@ -540,6 +570,7 @@ export function startOpenAICompatibleProxy(
       maxAgencyLevel:
         options.maxAgencyLevel ?? DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY.maxAgencyLevel
     })
+  const maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     res.on('error', () => {})
     req.on('error', () => {})
@@ -551,13 +582,33 @@ export function startOpenAICompatibleProxy(
       rejectUnauthorized(req, res, options.logger)
       return
     }
+    const rawContentLength = req.headers['content-length']
+    if (typeof rawContentLength === 'string' && /^\d+$/.test(rawContentLength.trim())) {
+      if (Number(rawContentLength.trim()) > maxRequestBodyBytes) {
+        rejectPayloadTooLarge(req, res, options.logger)
+        return
+      }
+    }
     const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
+    let totalBytes = 0
+    let exceeded = false
+    req.on('data', (c: Buffer) => {
+      if (exceeded) return
+      totalBytes += c.length
+      if (totalBytes > maxRequestBodyBytes) {
+        exceeded = true
+        chunks.length = 0
+        rejectPayloadTooLarge(req, res, options.logger)
+        return
+      }
+      chunks.push(c)
+    })
     req.on('end', () => {
+      if (exceeded) return
       void handleRequest(
         req,
         res,
-        Buffer.concat(chunks),
+        Buffer.concat(chunks, totalBytes),
         reqStart,
         options,
         runInference,
