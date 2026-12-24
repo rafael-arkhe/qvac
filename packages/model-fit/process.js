@@ -1,10 +1,13 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.FIT_PROCESS_MAX_RESPONSE_BYTES = exports.FIT_PROCESS_MAX_REQUEST_BYTES = exports.FIT_PROCESS_PROTOCOL_VERSION_V2 = exports.FIT_PROCESS_PROTOCOL_VERSION = void 0;
+exports.CANONICAL_FIT_METADATA_SCHEMA_VERSION = exports.FIT_PROCESS_MAX_RESPONSE_BYTES = exports.FIT_PROCESS_MAX_REQUEST_BYTES = exports.FIT_PROCESS_PROTOCOL_VERSION_V2 = exports.FIT_PROCESS_PROTOCOL_VERSION = void 0;
 exports.encodeFitProcessRequest = encodeFitProcessRequest;
 exports.encodeFitLlamaProcessRequest = encodeFitLlamaProcessRequest;
 exports.parseFitProcessResponse = parseFitProcessResponse;
 exports.resolveFitProcessRunnerPath = resolveFitProcessRunnerPath;
+exports.canonicalizeFitMetadata = canonicalizeFitMetadata;
+exports.toCanonicalRegistryFitMetadata = toCanonicalRegistryFitMetadata;
+exports.formatRegistryFitMetadata = formatRegistryFitMetadata;
 exports.FIT_PROCESS_PROTOCOL_VERSION = 1;
 exports.FIT_PROCESS_PROTOCOL_VERSION_V2 = 2;
 exports.FIT_PROCESS_MAX_REQUEST_BYTES = 64 * 1024;
@@ -235,4 +238,136 @@ function parseFitProcessResponse(value) {
 }
 function resolveFitProcessRunnerPath() {
     return require.resolve('./process-runner.js');
+}
+exports.CANONICAL_FIT_METADATA_SCHEMA_VERSION = 1;
+function serializeCanonicalFitValue(value, seen) {
+    if (value === null)
+        return 'null';
+    if (typeof value === 'boolean')
+        return value ? 'true' : 'false';
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value)) {
+            throw new TypeError('Canonical fit metadata cannot contain non-finite numbers');
+        }
+        return JSON.stringify(Object.is(value, -0) ? 0 : value);
+    }
+    if (typeof value === 'string')
+        return JSON.stringify(value);
+    if (Array.isArray(value)) {
+        if (seen.has(value)) {
+            throw new TypeError('Canonical fit metadata cannot contain circular references');
+        }
+        seen.add(value);
+        const items = value.map(item => {
+            if (item === undefined) {
+                throw new TypeError('Canonical fit metadata arrays cannot contain undefined');
+            }
+            return serializeCanonicalFitValue(item, seen);
+        });
+        seen.delete(value);
+        return `[${items.join(',')}]`;
+    }
+    if (typeof value === 'object') {
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) {
+            throw new TypeError('Canonical fit metadata only supports plain objects');
+        }
+        if (seen.has(value)) {
+            throw new TypeError('Canonical fit metadata cannot contain circular references');
+        }
+        seen.add(value);
+        const record = value;
+        const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        const entries = [];
+        for (const key of keys) {
+            const entryValue = record[key];
+            if (entryValue === undefined)
+                continue;
+            entries.push(`${JSON.stringify(key)}:${serializeCanonicalFitValue(entryValue, seen)}`);
+        }
+        seen.delete(value);
+        return `{${entries.join(',')}}`;
+    }
+    throw new TypeError(`Canonical fit metadata does not support value of type ${typeof value}`);
+}
+/**
+ * Deterministic canonical JSON serialization for fit metadata values.
+ * Object keys are sorted lexicographically by UTF-16 code unit, `-0` is
+ * normalized to `0`, and non-finite numbers or non-plain objects fail closed.
+ */
+function canonicalizeFitMetadata(value) {
+    if (value === undefined) {
+        throw new TypeError('Canonical fit metadata value is required');
+    }
+    return serializeCanonicalFitValue(value, new Set());
+}
+/**
+ * Converts a validated `FitResult` or `FitLlamaResult` into the canonical
+ * `registry-server` fit metadata representation.
+ */
+function toCanonicalRegistryFitMetadata(result) {
+    assertFitLlamaResult(result);
+    const deviceInventory = {
+        maxDevices: result.maxDevices,
+        nDevices: result.nDevices,
+        nGpuDevices: result.nGpuDevices
+    };
+    if (result.projection !== undefined) {
+        deviceInventory.projection = result.projection.map(row => ({
+            name: row.name,
+            totalBytes: row.totalBytes,
+            freeBytes: row.freeBytes,
+            marginBytes: row.marginBytes,
+            modelBytes: row.modelBytes,
+            contextBytes: row.contextBytes,
+            computeBytes: row.computeBytes
+        }));
+    }
+    const canonical = {
+        schemaVersion: exports.CANONICAL_FIT_METADATA_SCHEMA_VERSION,
+        status: result.status,
+        fits: result.fits,
+        reason: result.reason,
+        deviceInventory
+    };
+    if (result.status === 0) {
+        canonical.plan = {
+            nGpuLayers: result.nGpuLayers,
+            nCtx: result.nCtx,
+            nBatch: result.nBatch,
+            nUbatch: result.nUbatch,
+            tensorSplit: [...result.tensorSplit],
+            buftOverrides: [...result.buftOverrides]
+                .map(override => ({
+                pattern: override.pattern,
+                bufferType: override.bufferType
+            }))
+                .sort((a, b) => a.pattern < b.pattern
+                ? -1
+                : a.pattern > b.pattern
+                    ? 1
+                    : a.bufferType < b.bufferType
+                        ? -1
+                        : a.bufferType > b.bufferType
+                            ? 1
+                            : 0),
+            splitMode: result.splitMode,
+            mainGpu: result.mainGpu,
+            typeK: result.typeK,
+            typeV: result.typeV,
+            flashAttnType: result.flashAttnType
+        };
+    }
+    return canonical;
+}
+/**
+ * Produces the canonical `registry-server` fit metadata object alongside its
+ * deterministic canonical JSON encoding.
+ */
+function formatRegistryFitMetadata(result) {
+    const fitMetadata = toCanonicalRegistryFitMetadata(result);
+    return {
+        fitMetadata,
+        canonicalJson: canonicalizeFitMetadata(fitMetadata)
+    };
 }
