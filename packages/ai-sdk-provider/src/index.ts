@@ -30,6 +30,12 @@ export type { EndpointCategory, ModelConstant } from './models/types.js'
 export { allModels } from './models/constants.js'
 export * as models from './models/index.js'
 
+export {
+  PluginActionGateDeniedError,
+  computePluginActionReceiptHash,
+  createPluginActionGate,
+  hashActionPayload
+} from './action-gate.js'
 export type {
   ActionGateOutcome,
   ActionGateVerdict,
@@ -39,6 +45,7 @@ export type {
   PluginActionGate,
   PluginActionGateOptions,
   PluginActionReceipt,
+  PluginActionReceiptBody,
   PluginActionReceiptSink,
   PluginActionRequest,
   PluginId

@@ -1,4 +1,11 @@
 import {
+  PluginActionGateDeniedError,
+  createPluginActionGate,
+  hashActionPayload,
+  type PluginActionGate
+} from '@qvac/ai-sdk-provider/action-gate'
+
+import {
   HostUnavailableError,
   IncompatibleProviderError,
   UntrustedUpstreamError
@@ -45,6 +52,7 @@ export interface HostRuntimeDeps {
   readonly startManagedServe: (
     config: ManagedServeHostConfig
   ) => Promise<PossiblyIncompatibleHandle>
+  readonly actionGate?: PluginActionGate | undefined
 }
 
 export interface RunningManagedServeHost {
@@ -138,6 +146,7 @@ export async function startManagedServeHost(
   deps: HostRuntimeDeps
 ): Promise<RunningManagedServeHost> {
   const { config, logger } = deps
+  const actionGate = deps.actionGate ?? createPluginActionGate({ plugin: 'opencode' })
   const t0 = Date.now()
   const proxyToken = generateProxyToken()
   const live: { managed: ManagedServeHandle | undefined } = { managed: undefined }
@@ -165,7 +174,8 @@ export async function startManagedServeHost(
     openAICompatTransforms: config.openAICompatTransforms,
     getImageInput: () => imageInput,
     upstreamTimeoutMs: config.upstreamTimeoutMs,
-    logger
+    logger,
+    actionGate
   })
   const proxyBaseURL = `http://127.0.0.1:${proxy.port}/v1`
 
@@ -183,7 +193,21 @@ export async function startManagedServeHost(
   logger.log('first run downloads the model - this can take a while.')
 
   async function startCompatible(attempt: ManagedServeHostConfig): Promise<ManagedServeHandle> {
-    const managed = await deps.startManagedServe(attempt)
+    const { result: managed } = await actionGate.execute(
+      {
+        plugin: 'opencode',
+        action: 'host.startManagedServe',
+        target: attempt.modelId,
+        inputHash: hashActionPayload({
+          modelId: attempt.modelId,
+          ctxSize: attempt.ctxSize,
+          reasoningBudget: attempt.reasoningBudget,
+          tools: attempt.tools,
+          projectionModel: attempt.projectionModel ?? null
+        })
+      },
+      () => deps.startManagedServe(attempt)
+    )
     try {
       assertCompatibleHandle(managed)
     } catch (err) {
@@ -205,7 +229,11 @@ export async function startManagedServeHost(
       await managed.close().catch(() => {})
       failure = new HostUnavailableError(`${config.modelId} failed to load: ${loadError}`)
     } catch (err) {
-      if (err instanceof IncompatibleProviderError || err instanceof UntrustedUpstreamError) {
+      if (
+        err instanceof IncompatibleProviderError ||
+        err instanceof UntrustedUpstreamError ||
+        err instanceof PluginActionGateDeniedError
+      ) {
         throw err
       }
       failure = err

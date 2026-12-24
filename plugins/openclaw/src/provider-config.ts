@@ -13,6 +13,11 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 import {
+  createPluginActionGate,
+  hashActionPayload,
+  type PluginActionGate
+} from '@qvac/ai-sdk-provider/action-gate'
+import {
   qvacCatalog as sharedQvacCatalog,
   resolveModelConstant as resolveSharedModelConstant,
   type QvacCatalogEntry
@@ -513,24 +518,42 @@ function assertNoLegacyLocalService(config: OpenClawConfigLike | undefined): voi
 
 export async function prepareQvacRuntimeAuth(
   config: OpenClawConfigLike | undefined,
-  rawOptions: RawOptions
+  rawOptions: RawOptions,
+  actionGate: PluginActionGate = createPluginActionGate({ plugin: 'openclaw' })
 ): Promise<QvacPreparedRuntimeAuth> {
-  assertNoLegacyLocalService(config)
-  const options = prepareOptions(rawOptions)
-  const apiKey = loadApiKey(options.apiKeyFile)
-  const serve = await ensureQvacServe({
-    qvacCommand: options.qvacCommand,
-    apiKeyFile: options.apiKeyFile,
-    model: options.model,
-    host: options.host,
-    port: options.port,
-    cwd: options.cwd,
-    ctxSize: options.ctxSize,
-    reasoningBudget: options.reasoningBudget,
-    tools: options.tools,
-    readyTimeoutMs: options.readyTimeoutMs
-  })
-  return { apiKey, baseUrl: serve.baseUrl }
+  const { result } = await actionGate.execute(
+    {
+      plugin: 'openclaw',
+      action: 'runtime.prepareAuth',
+      target: 'qvac',
+      inputHash: hashActionPayload({
+        hasConfig: config !== undefined,
+        model: rawOptions.model ?? null,
+        host: rawOptions.host ?? null,
+        port: rawOptions.port ?? null,
+        qvacCommand: rawOptions.qvacCommand ?? null
+      })
+    },
+    async () => {
+      assertNoLegacyLocalService(config)
+      const options = prepareOptions(rawOptions)
+      const apiKey = loadApiKey(options.apiKeyFile)
+      const serve = await ensureQvacServe({
+        qvacCommand: options.qvacCommand,
+        apiKeyFile: options.apiKeyFile,
+        model: options.model,
+        host: options.host,
+        port: options.port,
+        cwd: options.cwd,
+        ctxSize: options.ctxSize,
+        reasoningBudget: options.reasoningBudget,
+        tools: options.tools,
+        readyTimeoutMs: options.readyTimeoutMs
+      })
+      return { apiKey, baseUrl: serve.baseUrl }
+    }
+  )
+  return result
 }
 
 export function createQvacSetupResult(
@@ -601,12 +624,13 @@ export function applyQvacSetupConfig(
 
 export function registerQvacProvider(
   api: QvacProviderRegistration,
-  rawOptions: RawOptions = {}
+  rawOptions: RawOptions = {},
+  actionGate: PluginActionGate = createPluginActionGate({ plugin: 'openclaw' })
 ): void {
   const pluginConfig = api.pluginConfig ?? {}
   const stateDir = api.runtime?.state.resolveStateDir() ?? resolveFallbackOpenClawStateDir()
   const apiKeyFile = resolveQvacApiKeyFile(stateDir)
-  const mergedOptions = () => ({
+  const mergedOptions = (): RawOptions => ({
     apiKeyFile,
     ...pluginConfig,
     ...rawOptions
@@ -629,22 +653,72 @@ export function registerQvacProvider(
         label: 'Local QVAC',
         hint: 'Start a local qvac-sdk serve',
         kind: 'custom',
-        // lunte-disable-next-line require-await
-        run: async ({ config }) => createQvacSetupResult(config, mergedOptions()),
-        // lunte-disable-next-line require-await
-        runNonInteractive: async ({ config }) => applyQvacSetupConfig(config, mergedOptions())
+        run: async ({ config }) => {
+          const opts = mergedOptions()
+          const { result } = await actionGate.execute(
+            {
+              plugin: 'openclaw',
+              action: 'auth.setup',
+              target: 'qvac',
+              inputHash: hashActionPayload({
+                model: opts.model ?? null,
+                hasConfig: Boolean(config)
+              })
+            },
+            () => createQvacSetupResult(config, opts)
+          )
+          return result
+        },
+        runNonInteractive: async ({ config }) => {
+          const opts = mergedOptions()
+          const { result } = await actionGate.execute(
+            {
+              plugin: 'openclaw',
+              action: 'auth.setupNonInteractive',
+              target: 'qvac',
+              inputHash: hashActionPayload({
+                model: opts.model ?? null,
+                hasConfig: Boolean(config)
+              })
+            },
+            () => applyQvacSetupConfig(config, opts)
+          )
+          return result
+        }
       }
     ],
-    prepareRuntimeAuth: ({ config }) => prepareQvacRuntimeAuth(config, mergedOptions()),
+    prepareRuntimeAuth: ({ config }) => prepareQvacRuntimeAuth(config, mergedOptions(), actionGate),
     catalog: {
       order: 'simple',
-      // lunte-disable-next-line require-await
-      run: async () => ({ provider: providerConfig() })
+      run: async () => {
+        const opts = mergedOptions()
+        const { result } = await actionGate.execute(
+          {
+            plugin: 'openclaw',
+            action: 'catalog.list',
+            target: 'qvac',
+            inputHash: hashActionPayload({ model: opts.model ?? null })
+          },
+          () => ({ provider: providerConfig() })
+        )
+        return result
+      }
     },
     staticCatalog: {
       order: 'simple',
-      // lunte-disable-next-line require-await
-      run: async () => ({ provider: providerConfig() })
+      run: async () => {
+        const opts = mergedOptions()
+        const { result } = await actionGate.execute(
+          {
+            plugin: 'openclaw',
+            action: 'catalog.staticList',
+            target: 'qvac',
+            inputHash: hashActionPayload({ model: opts.model ?? null })
+          },
+          () => ({ provider: providerConfig() })
+        )
+        return result
+      }
     },
     wizard: {
       setup: {
