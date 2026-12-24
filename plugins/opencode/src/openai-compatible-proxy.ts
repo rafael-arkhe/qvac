@@ -252,6 +252,38 @@ function rejectUnauthorized(req: IncomingMessage, res: ServerResponse, logger: H
   req.resume()
 }
 
+function resolveMaxRequestBodyBytes(maxRequestBodyBytes: number | undefined): number {
+  if (maxRequestBodyBytes === undefined) return DEFAULT_MAX_REQUEST_BODY_BYTES
+  if (!Number.isSafeInteger(maxRequestBodyBytes) || maxRequestBodyBytes <= 0) {
+    throw new RangeError('maxRequestBodyBytes must be a positive safe integer')
+  }
+  return maxRequestBodyBytes
+}
+
+function parseContentLength(header: string | undefined): number | undefined {
+  if (header === undefined) return undefined
+  const trimmed = header.trim()
+  if (!/^\d+$/.test(trimmed)) return undefined
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
+function rejectPayloadTooLarge(
+  req: IncomingMessage,
+  res: ServerResponse,
+  maxBytes: number,
+  logger: HostLogger
+): void {
+  logger.trace(`413 ${req.method ?? '?'} ${req.url ?? '?'} (max=${maxBytes})`)
+  writeProxyError(res, 413, {
+    message: `Request body exceeds the ${maxBytes}-byte limit.`,
+    type: 'invalid_request_error',
+    code: 'payload_too_large'
+  })
+  // Discard the remaining inbound bytes instead of buffering an oversized body.
+  req.resume()
+}
+
 async function forwardToUpstream(
   req: IncomingMessage,
   res: ServerResponse,
@@ -414,6 +446,7 @@ async function handleRequest(
 export function startOpenAICompatibleProxy(
   options: ProxyOptions
 ): Promise<StartedOpenAICompatibleProxy> {
+  const maxRequestBodyBytes = resolveMaxRequestBodyBytes(options.maxRequestBodyBytes)
   const runInference = createSerializedRunner()
   const actionGate = options.actionGate ?? createPluginActionGate({ plugin: 'opencode' })
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -427,13 +460,31 @@ export function startOpenAICompatibleProxy(
       rejectUnauthorized(req, res, options.logger)
       return
     }
+    const declaredLength = parseContentLength(req.headers['content-length'])
+    if (declaredLength !== undefined && declaredLength > maxRequestBodyBytes) {
+      rejectPayloadTooLarge(req, res, maxRequestBodyBytes, options.logger)
+      return
+    }
     const chunks: Buffer[] = []
-    req.on('data', (c: Buffer) => chunks.push(c))
+    let totalBytes = 0
+    let exceeded = false
+    req.on('data', (c: Buffer) => {
+      if (exceeded) return
+      totalBytes += c.length
+      if (totalBytes > maxRequestBodyBytes) {
+        exceeded = true
+        chunks.length = 0
+        rejectPayloadTooLarge(req, res, maxRequestBodyBytes, options.logger)
+        return
+      }
+      chunks.push(c)
+    })
     req.on('end', () => {
+      if (exceeded) return
       void handleRequest(
         req,
         res,
-        Buffer.concat(chunks),
+        Buffer.concat(chunks, totalBytes),
         reqStart,
         options,
         runInference,
