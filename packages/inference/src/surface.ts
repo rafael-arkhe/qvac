@@ -332,3 +332,14 @@ export type { ProfilerRuntimeOptions, ProfilerExport } from '@/profiling/index'
 export type { RpcServerProvider, RpcServerHandle } from '@/schemas/rpc-server'
 
 export { getRpcDeviceMap, type RpcDeviceMapping } from '@/rpc/device-map'
+
+// Fail-closed ActionGate protocol and verifiable receipt types.
+export type {
+  ActionContext,
+  ActionGateProtocol,
+  ActionGateReason,
+  ActionReceipt,
+  AgencyLevel,
+  AgencyThresholdPolicy,
+  GateDecision
+} from '@/action-gate'
