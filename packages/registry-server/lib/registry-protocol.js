@@ -1,6 +1,8 @@
 'use strict'
 
+const crypto = require('crypto')
 const { z } = require('zod')
+const { baseModelFields } = require('./model-schema')
 
 const REGISTRY_PROTOCOL_VERSION = 1
 const ENFORCEMENT_MODE_FAIL_CLOSED = 'fail-closed'
@@ -16,6 +18,14 @@ const REGISTRY_PROTOCOL_ERROR_CODES = Object.freeze({
 
 const SHA256_HEX_RE = /^[a-fA-F0-9]{64}$/
 const INTERFACE_ID_RE = /^[a-zA-Z0-9@._:/-]+$/
+
+class RegistryProtocolError extends TypeError {
+  constructor(code, message) {
+    super(message)
+    this.name = 'RegistryProtocolError'
+    this.code = code
+  }
+}
 
 /**
  * @typedef {Object} ModelProvenanceRecord
@@ -133,17 +143,340 @@ const canonicalFitMetadataSchema = z
   })
   .strict()
 
+function _serializeCanonicalValue(value, seen) {
+  if (value === null) return 'null'
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new RegistryProtocolError(
+        REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+        'Canonical metadata cannot contain non-finite numbers'
+      )
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value)
+  }
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new RegistryProtocolError(
+        REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+        'Canonical metadata cannot contain circular references'
+      )
+    }
+    seen.add(value)
+    const items = value.map((item) => {
+      if (item === undefined) {
+        throw new RegistryProtocolError(
+          REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+          'Canonical metadata arrays cannot contain undefined'
+        )
+      }
+      return _serializeCanonicalValue(item, seen)
+    })
+    seen.delete(value)
+    return `[${items.join(',')}]`
+  }
+  if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value)
+    if (proto !== Object.prototype && proto !== null) {
+      throw new RegistryProtocolError(
+        REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+        'Canonical metadata only supports plain objects'
+      )
+    }
+    if (seen.has(value)) {
+      throw new RegistryProtocolError(
+        REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+        'Canonical metadata cannot contain circular references'
+      )
+    }
+    seen.add(value)
+    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    const entries = []
+    for (const key of keys) {
+      const entryValue = value[key]
+      if (entryValue === undefined) continue
+      entries.push(`${JSON.stringify(key)}:${_serializeCanonicalValue(entryValue, seen)}`)
+    }
+    seen.delete(value)
+    return `{${entries.join(',')}}`
+  }
+  throw new RegistryProtocolError(
+    REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+    `Canonical metadata does not support value of type ${typeof value}`
+  )
+}
+
+function canonicalizeMetadata(metadata) {
+  if (metadata === undefined) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+      'Canonical metadata value is required'
+    )
+  }
+  return _serializeCanonicalValue(metadata, new Set())
+}
+
+function computeCanonicalMetadataDigest(metadata) {
+  const canonicalJson = typeof metadata === 'string' ? metadata : canonicalizeMetadata(metadata)
+  return crypto.createHash('sha256').update(canonicalJson, 'utf8').digest('hex')
+}
+
+function validateModelProvenance(provenance) {
+  if (provenance === undefined || provenance === null) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.PROVENANCE_REQUIRED,
+      'Model provenance record is required (fail-closed)'
+    )
+  }
+  const parsed = modelProvenanceRecordSchema.safeParse(provenance)
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.PROVENANCE_INVALID,
+      `Invalid model provenance record: ${issues.join('; ')}`
+    )
+  }
+  return {
+    ...parsed.data,
+    artifactSha256: parsed.data.artifactSha256.toLowerCase()
+  }
+}
+
+function validateAllowedInterface(requestedInterface, policyOrAllowed) {
+  const reqCheck = allowedInterfaceIdentifierSchema.safeParse(requestedInterface)
+  if (!reqCheck.success) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.ALLOWED_INTERFACE_REQUIRED,
+      'Requested interface must be a concrete non-wildcard identifier'
+    )
+  }
+
+  if (typeof policyOrAllowed === 'string') {
+    const allowedCheck = allowedInterfaceIdentifierSchema.safeParse(policyOrAllowed)
+    if (!allowedCheck.success) {
+      throw new RegistryProtocolError(
+        REGISTRY_PROTOCOL_ERROR_CODES.ALLOWED_INTERFACE_REQUIRED,
+        'allowed_interface must be a concrete non-wildcard identifier'
+      )
+    }
+    if (requestedInterface !== policyOrAllowed) {
+      throw new RegistryProtocolError(
+        REGISTRY_PROTOCOL_ERROR_CODES.ALLOWED_INTERFACE_MISMATCH,
+        `Requested interface "${requestedInterface}" diverges from allowed_interface "${policyOrAllowed}"`
+      )
+    }
+    return requestedInterface
+  }
+
+  const policyCheck = allowedInterfacePolicySchema.safeParse(policyOrAllowed)
+  if (!policyCheck.success) {
+    const issues = policyCheck.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.ALLOWED_INTERFACE_REQUIRED,
+      `Invalid AllowedInterfacePolicy: ${issues.join('; ')}`
+    )
+  }
+
+  const policy = policyCheck.data
+  const permitted = new Set([policy.allowed_interface, ...(policy.allowedCapabilities || [])])
+  if (!permitted.has(requestedInterface)) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.ALLOWED_INTERFACE_MISMATCH,
+      `Requested interface "${requestedInterface}" is not permitted by allowed_interface "${policy.allowed_interface}"`
+    )
+  }
+  return requestedInterface
+}
+
+function _sortBuftOverrides(overrides) {
+  return overrides
+    .map((item) => ({ pattern: item.pattern, bufferType: item.bufferType }))
+    .sort((a, b) =>
+      a.pattern < b.pattern
+        ? -1
+        : a.pattern > b.pattern
+          ? 1
+          : a.bufferType < b.bufferType
+            ? -1
+            : a.bufferType > b.bufferType
+              ? 1
+              : 0
+    )
+}
+
+function normalizeFitMetadataForRegistry(fitInput) {
+  if (!fitInput || typeof fitInput !== 'object' || Array.isArray(fitInput)) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+      'fitMetadata must be an object'
+    )
+  }
+
+  let candidate = fitInput
+  if (!('schemaVersion' in fitInput) && 'maxDevices' in fitInput) {
+    const deviceInventory = {
+      maxDevices: fitInput.maxDevices,
+      nDevices: fitInput.nDevices,
+      nGpuDevices: fitInput.nGpuDevices
+    }
+    if (fitInput.projection !== undefined) {
+      deviceInventory.projection = fitInput.projection
+    }
+    candidate = {
+      schemaVersion: 1,
+      status: fitInput.status,
+      fits: fitInput.fits,
+      reason: fitInput.reason,
+      deviceInventory
+    }
+    if (fitInput.status === 0) {
+      candidate.plan = {
+        nGpuLayers: fitInput.nGpuLayers,
+        nCtx: fitInput.nCtx,
+        nBatch: fitInput.nBatch,
+        nUbatch: fitInput.nUbatch,
+        tensorSplit: fitInput.tensorSplit,
+        buftOverrides: Array.isArray(fitInput.buftOverrides)
+          ? _sortBuftOverrides(fitInput.buftOverrides)
+          : fitInput.buftOverrides,
+        splitMode: fitInput.splitMode,
+        mainGpu: fitInput.mainGpu,
+        typeK: fitInput.typeK,
+        typeV: fitInput.typeV,
+        flashAttnType: fitInput.flashAttnType
+      }
+    }
+  } else if (candidate.plan && Array.isArray(candidate.plan.buftOverrides)) {
+    candidate = {
+      ...candidate,
+      plan: {
+        ...candidate.plan,
+        buftOverrides: _sortBuftOverrides(candidate.plan.buftOverrides)
+      }
+    }
+  }
+
+  const parsed = canonicalFitMetadataSchema.safeParse(candidate)
+  if (!parsed.success) {
+    const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`)
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+      `Invalid canonical fit metadata: ${issues.join('; ')}`
+    )
+  }
+
+  const fitMetadata = parsed.data
+  const canonicalJson = canonicalizeMetadata(fitMetadata)
+  const digestSha256 = computeCanonicalMetadataDigest(canonicalJson)
+  return { fitMetadata, canonicalJson, digestSha256 }
+}
+
+function createRegistryProtocol() {
+  const records = new Map()
+
+  return {
+    validateProvenance: validateModelProvenance,
+    validateAllowedInterface,
+    canonicalizeMetadata,
+    registerModelRecord(record) {
+      if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw new RegistryProtocolError(
+          REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+          'Model registration record must be an object'
+        )
+      }
+      if (typeof record.modelId !== 'string' || record.modelId.length === 0) {
+        throw new RegistryProtocolError(
+          REGISTRY_PROTOCOL_ERROR_CODES.CANONICAL_METADATA_INVALID,
+          'Model registration record requires a non-empty modelId'
+        )
+      }
+
+      const provenance = validateModelProvenance(record.provenance)
+      const allowedInterface = validateAllowedInterface(
+        record.allowed_interface,
+        record.policy || record.allowed_interface
+      )
+
+      const normalizedFit = record.fitMetadata
+        ? normalizeFitMetadataForRegistry(record.fitMetadata).fitMetadata
+        : undefined
+
+      const normalizedRecord = {
+        ...record,
+        provenance,
+        allowed_interface: allowedInterface,
+        ...(normalizedFit ? { fitMetadata: normalizedFit } : {})
+      }
+
+      const canonicalMetadataJson = canonicalizeMetadata(normalizedRecord)
+      const metadataDigestSha256 = computeCanonicalMetadataDigest(canonicalMetadataJson)
+
+      const canonicalized = {
+        protocolVersion: REGISTRY_PROTOCOL_VERSION,
+        record: normalizedRecord,
+        canonicalMetadataJson,
+        metadataDigestSha256
+      }
+
+      records.set(record.modelId, canonicalized)
+      return canonicalized
+    },
+    assertLoadAllowed(modelId, requestedInterface) {
+      const entry = records.get(modelId)
+      if (!entry) {
+        throw new RegistryProtocolError(
+          REGISTRY_PROTOCOL_ERROR_CODES.MODEL_NOT_REGISTERED,
+          `Model "${modelId}" is not registered with verified provenance`
+        )
+      }
+      validateModelProvenance(entry.record.provenance)
+      validateAllowedInterface(
+        requestedInterface,
+        entry.record.policy || entry.record.allowed_interface
+      )
+      return entry
+    },
+    getModelRecord(modelId) {
+      return records.get(modelId) || null
+    },
+    clear() {
+      records.clear()
+    }
+  }
+}
+
+const failClosedAddModelRequestSchema = z
+  .object({
+    ...baseModelFields,
+    provenance: modelProvenanceRecordSchema,
+    allowed_interface: allowedInterfaceIdentifierSchema,
+    allowedInterfacePolicy: allowedInterfacePolicySchema.optional(),
+    fitMetadata: canonicalFitMetadataSchema.optional(),
+    skipExisting: z.boolean().optional()
+  })
+  .strict()
+
 module.exports = {
   REGISTRY_PROTOCOL_VERSION,
   ENFORCEMENT_MODE_FAIL_CLOSED,
   REGISTRY_PROTOCOL_ERROR_CODES,
   SHA256_HEX_RE,
   INTERFACE_ID_RE,
+  RegistryProtocolError,
   allowedInterfaceIdentifierSchema,
   modelProvenanceRecordSchema,
   allowedInterfacePolicySchema,
   canonicalFitProjectionRowSchema,
   canonicalFitBuftOverrideSchema,
   canonicalFitPlanSchema,
-  canonicalFitMetadataSchema
+  canonicalFitMetadataSchema,
+  failClosedAddModelRequestSchema,
+  canonicalizeMetadata,
+  computeCanonicalMetadataDigest,
+  validateModelProvenance,
+  validateAllowedInterface,
+  normalizeFitMetadataForRegistry,
+  createRegistryProtocol
 }

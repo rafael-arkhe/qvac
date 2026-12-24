@@ -3,7 +3,12 @@ import {
   handleStopRpcServer,
   handleDiscoverRpcServers
 } from '@/handlers/rpc-server'
-import { type Request } from '@/schemas/index'
+import {
+  normalizeModelType,
+  type LoadModelRequest,
+  type ModelProgressUpdate,
+  type Request
+} from '@/schemas/index'
 import { dispatchPluginReply, dispatchPluginStream } from '@/handlers/plugin-dispatch'
 import { handleLoadModel } from '@/handlers/load-model/index'
 import { handleUnloadModel } from '@/handlers/unload-model'
@@ -42,10 +47,20 @@ import type {
   DuplexStreamHandler
 } from '@/handlers/types'
 
+import { modelProvenanceRegistry, type CanonicalizedModelRecord } from '@/registry-protocol'
+
 export {
   REGISTRY_PROTOCOL_VERSION,
   ENFORCEMENT_MODE_FAIL_CLOSED,
   REGISTRY_PROTOCOL_ERROR_CODES,
+  RegistryProtocolError,
+  canonicalizeMetadata,
+  computeCanonicalMetadataDigest,
+  validateModelProvenance,
+  validateAllowedInterface,
+  FailClosedModelRegistry,
+  createFailClosedModelRegistry,
+  modelProvenanceRegistry,
   type RegistryProtocolErrorCode,
   type ModelProvenanceRecord,
   type AllowedInterfacePolicy,
@@ -57,6 +72,39 @@ export {
   type CanonicalizedModelRecord,
   type ModelRegistryProtocol
 } from '@/registry-protocol'
+
+let failClosedRegistryEnforcement = false
+
+export function setFailClosedRegistryEnforcement(enabled: boolean): void {
+  failClosedRegistryEnforcement = enabled
+}
+
+export function isFailClosedRegistryEnforcementEnabled(): boolean {
+  return failClosedRegistryEnforcement
+}
+
+export function enforceModelLoadWithProtocol(
+  modelId: string,
+  requestedInterface: string
+): CanonicalizedModelRecord | null {
+  const normalizedInterface = normalizeModelType(requestedInterface)
+  const hasRegistered =
+    modelId.length > 0 && modelProvenanceRegistry.getModelRecord(modelId) !== null
+  if (failClosedRegistryEnforcement || hasRegistered) {
+    return modelProvenanceRegistry.assertLoadAllowed(modelId, normalizedInterface)
+  }
+  return null
+}
+
+function handleFailClosedLoadModel(
+  request: LoadModelRequest,
+  progressCallback?: (update: ModelProgressUpdate) => void
+) {
+  if ('modelSrc' in request) {
+    enforceModelLoadWithProtocol(request.modelSrc ?? '', request.modelType)
+  }
+  return handleLoadModel(request, progressCallback)
+}
 
 // Capability handlers route a request to whichever plugin serves the loaded
 // model's type. Every model capability shares this shape, so one factory each
@@ -130,7 +178,7 @@ export const registry: Record<string, HandlerEntry> = {
   state: { type: 'reply', handler: handleState },
   loadModel: {
     type: 'reply',
-    handler: handleLoadModel,
+    handler: handleFailClosedLoadModel,
     supportsProgress: true
   },
   downloadAsset: { type: 'reply', handler: handleDownloadAsset, supportsProgress: true },

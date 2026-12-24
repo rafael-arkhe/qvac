@@ -241,3 +241,4 @@ export declare function fitParams(config: FitConfig): FitResult;
  * process-wide.
  */
 export declare function fitParamsAsync(config: FitConfig): Promise<FitResult>;
+export { CANONICAL_FIT_METADATA_SCHEMA_VERSION, canonicalizeFitMetadata, toCanonicalRegistryFitMetadata, formatRegistryFitMetadata, type CanonicalFitProjectionRow, type CanonicalFitBuftOverride, type CanonicalFitPlan, type CanonicalModelFitMetadata, type CanonicalModelFitEnvelope } from './process';
