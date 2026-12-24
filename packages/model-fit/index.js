@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.FIT_STATUS = void 0;
+exports.formatRegistryFitMetadata = exports.toCanonicalRegistryFitMetadata = exports.canonicalizeFitMetadata = exports.CANONICAL_FIT_METADATA_SCHEMA_VERSION = exports.FIT_STATUS = void 0;
 exports.fitParams = fitParams;
 exports.fitParamsAsync = fitParamsAsync;
 /* eslint-disable @typescript-eslint/no-require-imports -- Bare modules expose CommonJS export shapes. */
@@ -129,3 +129,8 @@ function fitParams(config) {
 async function fitParamsAsync(config) {
     return binding.paramsFitAsync(prepareFitConfig(config));
 }
+var process_1 = require("./process");
+Object.defineProperty(exports, "CANONICAL_FIT_METADATA_SCHEMA_VERSION", { enumerable: true, get: function () { return process_1.CANONICAL_FIT_METADATA_SCHEMA_VERSION; } });
+Object.defineProperty(exports, "canonicalizeFitMetadata", { enumerable: true, get: function () { return process_1.canonicalizeFitMetadata; } });
+Object.defineProperty(exports, "toCanonicalRegistryFitMetadata", { enumerable: true, get: function () { return process_1.toCanonicalRegistryFitMetadata; } });
+Object.defineProperty(exports, "formatRegistryFitMetadata", { enumerable: true, get: function () { return process_1.formatRegistryFitMetadata; } });

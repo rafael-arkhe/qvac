@@ -7,9 +7,54 @@ export type { ExternalConsumerConfig } from './types/config.js'
 export type { TestExecutor, TestResult } from './core/consumer-base.js'
 export type { TestHandler, TestExecutorConfig } from './types/test-handler.js'
 export type { TestDefinitions, ExtractTest, HandlerFn } from './core/base-executor.js'
+export type {
+  EpistemicStatus,
+  AblationConditionKind,
+  AblationTrialContext,
+  AblationTrialMetrics,
+  AblationHarnessExecutor,
+  AblationExperimentConfig,
+  ResolvedAblationExperimentConfig,
+  AblationSeedSummary,
+  AblationConditionResult,
+  EmpiricalDeltas,
+  PairedStatisticalSummary,
+  ExperimentManifest
+} from './types/ablation-experiment.js'
 
 // Schema exports (for validation)
+export {
+  epistemicStatusSchema,
+  ablationConditionKindSchema,
+  ablationExperimentConfigSchema,
+  ablationSeedSummarySchema,
+  ablationConditionResultSchema,
+  empiricalDeltasSchema,
+  pairedStatisticalSummarySchema,
+  experimentManifestSchema
+} from './types/ablation-experiment.js'
 export { expectationSchema } from './schemas/expectations.js'
+export {
+  ABLATION_MANIFEST_SCHEMA_VERSION,
+  DEFAULT_MIN_SEEDS,
+  epistemicStatusSchema,
+  ablationHooksSchema,
+  ablationRegimeResultSchema,
+  ablationComparisonSchema,
+  ablationVerdictSchema,
+  ablationManifestSchema
+} from './schemas/ablation-manifest.js'
+export type {
+  EpistemicStatus,
+  AblationHooks,
+  AblatableRunner,
+  AblationRegimeResult,
+  AblationComparison,
+  AblationVerdict,
+  AblationManifest
+} from './schemas/ablation-manifest.js'
+export { runAblation, defaultAblatableRunner } from './cli/commands/ablation-run.js'
+export type { AblationRunOptions, AblationCliOptions } from './cli/commands/ablation-run.js'
 export { mqttConnectionSchema } from './schemas/mqtt-config.js'
 export { testDefinitionSchema, stepSchema } from './types/test-definition.js'
 export { qvacTestConfigSchema } from './types/config.js'
@@ -34,6 +79,17 @@ export { defineTests } from './core/define-tests.js'
 export { defineConfig } from './types/config.js'
 
 // Core exports
+export {
+  resolveCommitSha,
+  createSeededPrng,
+  createDefaultContainmentExecutor,
+  computeManifestDigest,
+  computeEmpiricalDeltas,
+  computePairedStatistics,
+  runAblationExperiment,
+  validateExperimentManifest
+} from './core/ablation-harness.js'
+export type { DefaultContainmentOptions } from './core/ablation-harness.js'
 export { BatchOrchestrator } from './core/batch-orchestrator.js'
 export { ConsumerBase } from './core/consumer-base.js'
 export { StepInterpreter, StepIncompleteError } from './core/step-interpreter.js'

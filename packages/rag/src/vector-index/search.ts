@@ -24,6 +24,7 @@ import {
 } from '../search.js'
 import { selectDiverse } from '../diversify.js'
 import { QvacErrorRAG, ERR_CODES } from '../errors.js'
+import { isRetiredDocument } from '../memory.js'
 import { PADDING_ID, TURBOVEC_MAX_COMPONENT, type NativeSearchResult } from './native.js'
 import { normalizeRows, type OpenIndex } from './registry.js'
 import type { HyperDBReader } from '../db/db-types.js'
@@ -69,16 +70,19 @@ export async function indexSearch(
   if (scope.documentIds !== undefined && scope.documentIds.length === 0) return []
 
   const { namespace } = scope
+  const includeRetired = options.includeRetired === true
   let allowed: Set<string> | null = null
   let allowlist: BigUint64Array | null = null
   let documents: DocumentRecord[] = []
   if (scope.documentIds !== undefined) {
-    documents = await resolveDocuments(reader, scope, options.strict)
+    documents = await resolveDocuments(reader, scope, options.strict, includeRetired)
     allowed = new Set(documents.map((document) => document.documentId))
     allowlist = await nativeIdsOf(reader, documents)
     if (allowlist.length === 0) return []
   }
 
+  const retiredCache =
+    scope.documentIds === undefined && !includeRetired ? new Map<string, boolean>() : null
   const dims = space.dimensions
   const cosine = space.metric === 'cosine'
   const queryNorm = cosine ? norm(query.vector, 0, dims) : 1
@@ -86,11 +90,24 @@ export async function indexSearch(
 
   const { perDocument, minScore } = options
 
+  async function isRetired(documentId: string): Promise<boolean> {
+    if (!retiredCache) return false
+    let retired = retiredCache.get(documentId)
+    if (retired === undefined) {
+      const doc = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+      retired = doc ? isRetiredDocument(doc) : false
+      retiredCache.set(documentId, retired)
+    }
+    return retired
+  }
+
   // The top `want` candidates, rescored exactly and sorted.
   async function candidates(
     want: number
   ): Promise<
-    { hits: SearchHit[]; available: number; pastFloor: boolean } | 'stale' | 'unavailable'
+    | { hits: SearchHit[]; available: number; pastFloor: boolean; skippedRetired: boolean }
+    | 'stale'
+    | 'unavailable'
   > {
     const index = await untilAborted(openIndex(), options.signal)
     if (!index) return 'unavailable'
@@ -99,7 +116,7 @@ export async function indexSearch(
       return 'unavailable'
     }
     const available = allowlist ? allowlist.length : index.rows()
-    if (available === 0) return { hits: [], available, pastFloor: true }
+    if (available === 0) return { hits: [], available, pastFloor: true, skippedRetired: false }
 
     const vector = query.vector.slice()
     if (index.normalize) normalizeRows(vector, dims)
@@ -108,11 +125,16 @@ export async function indexSearch(
     const hits: SearchHit[] = []
     let margin = 0
     let marginBelow = 0
+    let skippedRetired = false
     for (let slot = 0; slot < result.k; slot++) {
       const id = result.ids[slot]
       if (id === PADDING_ID) break
       const chunk = await readChunk(reader, namespace, id)
       if (!chunk || (allowed && !allowed.has(chunk.documentId))) continue
+      if (await isRetired(chunk.documentId)) {
+        skippedRetired = true
+        continue
+      }
       checkStoredVector(chunk, dims, encoding)
       decodeVectorInto(chunk.vector, stored, 0, dims, encoding)
       let score = dot(query.vector, stored, 0)
@@ -128,7 +150,7 @@ export async function indexSearch(
     }
     throwIfAborted(options.signal)
     const pastFloor = minScore !== undefined && margin > 0 && marginBelow === margin
-    return { hits: sortHits(hits, scope), available, pastFloor }
+    return { hits: sortHits(hits, scope), available, pastFloor, skippedRetired }
   }
 
   const listed = scope.documentIds === undefined ? null : documents
@@ -137,6 +159,9 @@ export async function indexSearch(
   for (;;) {
     const found = await candidates(pool)
     if (typeof found === 'string') return found
+    if (found.skippedRetired && (found.hits.length < k || perDocument !== undefined)) {
+      return await scanSearch(reader, space, encoding, scope, query, k, options)
+    }
     const ranked =
       minScore === undefined ? found.hits : found.hits.filter((hit) => hit.score >= minScore)
     if (perDocument === undefined) {
@@ -146,7 +171,11 @@ export async function indexSearch(
     selected = selectDiverse(ranked, k, perDocument)
     if (found.pastFloor || pool >= found.available) break
     const window = { hits: found.hits, ranked }
-    if (await selectionComplete(reader, namespace, listed, window, k, perDocument)) break
+    if (
+      await selectionComplete(reader, namespace, listed, window, k, perDocument, includeRetired)
+    ) {
+      break
+    }
     const next = Math.min(MAX_POOL, pool * POOL_GROWTH)
     if (next === pool || next * SCAN_SHARE >= found.available) {
       return await scanSearch(reader, space, encoding, scope, query, k, options)
@@ -169,7 +198,8 @@ async function selectionComplete(
   listed: DocumentRecord[] | null,
   window: { hits: SearchHit[]; ranked: SearchHit[] },
   k: number,
-  perDocument: number
+  perDocument: number,
+  includeRetired: boolean
 ): Promise<boolean> {
   const inWindow = countByDocument(window.hits)
   const inRanked = countByDocument(window.ranked)
@@ -195,7 +225,11 @@ async function selectionComplete(
       if (round < count) chosen++
       else if (round === count && (await mayHoldMore(documentId, count))) return false
     }
-    if (round === 0 && chosen < k && (await anyOutside(reader, namespace, listed, inWindow))) {
+    if (
+      round === 0 &&
+      chosen < k &&
+      (await anyOutside(reader, namespace, listed, inWindow, includeRetired))
+    ) {
       return false
     }
     // Every document is out of window hits; later rounds can't change anything.
@@ -216,10 +250,13 @@ async function anyOutside(
   reader: HyperDBReader,
   namespace: string,
   listed: DocumentRecord[] | null,
-  inWindow: Map<string, number>
+  inWindow: Map<string, number>,
+  includeRetired: boolean
 ): Promise<boolean> {
   const outside = (document: DocumentRecord) =>
-    document.chunkCount > 0 && !inWindow.has(document.documentId)
+    document.chunkCount > 0 &&
+    !inWindow.has(document.documentId) &&
+    (includeRetired || !isRetiredDocument(document))
   if (listed) return listed.some(outside)
   const range = { gte: { namespace }, lte: { namespace } }
   for await (const document of reader.find<DocumentRecord>(DOCUMENTS, range)) {

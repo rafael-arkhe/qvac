@@ -353,3 +353,27 @@ export {
   type AgencyThresholdPolicy,
   type GateDecision
 } from '@/action-gate'
+
+export {
+  REGISTRY_PROTOCOL_VERSION,
+  ENFORCEMENT_MODE_FAIL_CLOSED,
+  REGISTRY_PROTOCOL_ERROR_CODES,
+  RegistryProtocolError,
+  canonicalizeMetadata,
+  computeCanonicalMetadataDigest,
+  validateModelProvenance,
+  validateAllowedInterface,
+  FailClosedModelRegistry,
+  createFailClosedModelRegistry,
+  modelProvenanceRegistry,
+  type RegistryProtocolErrorCode,
+  type ModelProvenanceRecord,
+  type AllowedInterfacePolicy,
+  type CanonicalFitProjectionRow,
+  type CanonicalFitBuftOverride,
+  type CanonicalFitPlan,
+  type CanonicalModelFitMetadata,
+  type ModelRegistryRegistrationRecord,
+  type CanonicalizedModelRecord,
+  type ModelRegistryProtocol
+} from '@/registry-protocol'

@@ -29,3 +29,24 @@ export type { QvacManagedErrorCode } from './managed/errors.js'
 export type { EndpointCategory, ModelConstant } from './models/types.js'
 export { allModels } from './models/constants.js'
 export * as models from './models/index.js'
+
+export {
+  PluginActionGateDeniedError,
+  computePluginActionReceiptHash,
+  createPluginActionGate,
+  hashActionPayload
+} from './action-gate.js'
+export type {
+  ActionGateOutcome,
+  ActionGateVerdict,
+  PluginActionDecision,
+  PluginActionEvaluator,
+  PluginActionExecutionResult,
+  PluginActionGate,
+  PluginActionGateOptions,
+  PluginActionReceipt,
+  PluginActionReceiptBody,
+  PluginActionReceiptSink,
+  PluginActionRequest,
+  PluginId
+} from './action-gate.js'

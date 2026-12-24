@@ -15,6 +15,7 @@ import { reportCompare } from './commands/report-compare.js'
 import { reportFormat } from './commands/report-format.js'
 import { catalogValidate } from './commands/catalog-validate.js'
 import { reportMatrix } from './commands/report-matrix.js'
+import { ablationRun } from './commands/ablation-run.js'
 import {
   runLocalDesktop,
   runLocalAndroid,
@@ -237,6 +238,19 @@ program
   .option('--config <path>', 'Path to config directory', process.cwd())
   .option('--list-operations', 'Also print the operations the vocabulary declares')
   .action(catalogValidate)
+
+program
+  .command('ablation:run')
+  .description('Executar ablação determinística sob demanda e gravar o manifesto JSON')
+  .option(
+    '--output <file>',
+    'Caminho do arquivo JSON do manifesto',
+    'reports/ablation-manifest.json'
+  )
+  .option('--seeds <count>', 'Quantidade de seeds determinísticas (mínimo 20 para PASS)', '20')
+  .option('--alpha <number>', 'Limiar de significância estatística (padrão: 0.05)', '0.05')
+  .option('--run-id <id>', 'Identificador único da execução')
+  .action(ablationRun)
 
 // ---------------------------------------------------------------------------
 // run:local:* — one-liner local development commands

@@ -2,7 +2,24 @@ import { z } from 'zod'
 
 import { QvacErrorRAG, ERR_CODES } from './errors.js'
 import { fromZodError } from './validation.js'
-import { hasProtoKey, metadataProblem, name, optionalJson, rowSizeProblem, text } from './limits.js'
+import {
+  hasProtoKey,
+  isWellFormed,
+  metadataProblem,
+  name,
+  optionalJson,
+  rowSizeProblem,
+  text
+} from './limits.js'
+import {
+  ASM_METADATA_KEY,
+  attachMemoryMetadata,
+  memoryMetadataInputSchema,
+  parseStoredEnvelope,
+  type MemoryMetadataInput,
+  type ReadMemoryAuditParams,
+  type RetireDocumentParams
+} from './memory.js'
 import type {
   DeleteDocumentsParams,
   ImportOptions,
@@ -64,6 +81,7 @@ const documentSchema = z
   .object({
     id: name,
     metadata: metadataSchema,
+    memory: memoryMetadataInputSchema.optional(),
     spaceId: z.string().min(1).optional(),
     chunks: z.array(chunkSchema)
   })
@@ -73,7 +91,8 @@ const textDocumentSchema = z
   .object({
     id: name,
     text,
-    metadata: metadataSchema
+    metadata: metadataSchema,
+    memory: memoryMetadataInputSchema.optional()
   })
   .strict()
 
@@ -91,6 +110,7 @@ const chunkedDocumentSchema = z
   .object({
     id: name,
     metadata: metadataSchema,
+    memory: memoryMetadataInputSchema.optional(),
     chunks: z.array(textChunkSchema)
   })
   .strict()
@@ -138,6 +158,7 @@ const searchSchema = z
     k: z.number().int().positive(),
     perDocument: z.number().int().positive().optional(),
     minScore: z.number().finite().optional(),
+    includeRetired: z.boolean().optional(),
     signal: signalSchema.optional()
   })
   .strict()
@@ -149,6 +170,7 @@ const textSearchSchema = z
     k: z.number().int().positive(),
     perDocument: z.number().int().positive().optional(),
     minScore: z.number().finite().optional(),
+    includeRetired: z.boolean().optional(),
     signal: signalSchema.optional()
   })
   .strict()
@@ -178,21 +200,38 @@ export function toVector(value: ArrayLike<number>, label: string): Float32Array 
 // the first write rather than failing midway through the batch.
 function toJsonMetadata(
   id: string,
-  metadata: Record<string, unknown> | undefined
+  metadata: Record<string, unknown> | undefined,
+  memory?: MemoryMetadataInput
 ): Record<string, unknown> | undefined {
-  if (metadata === undefined) return undefined
-  let json: Record<string, unknown>
-  try {
-    json = JSON.parse(JSON.stringify(metadata)) as Record<string, unknown>
-  } catch (error) {
-    throw new QvacErrorRAG({
-      code: ERR_CODES.INVALID_INPUT,
-      adds: `document '${id}' metadata is not JSON-serializable: ${error instanceof Error ? error.message : String(error)}`
-    })
+  let json: Record<string, unknown> | undefined
+  if (metadata !== undefined) {
+    try {
+      json = JSON.parse(JSON.stringify(metadata)) as Record<string, unknown>
+    } catch (error) {
+      throw new QvacErrorRAG({
+        code: ERR_CODES.INVALID_INPUT,
+        adds: `document '${id}' metadata is not JSON-serializable: ${error instanceof Error ? error.message : String(error)}`
+      })
+    }
+    const problem = metadataProblem(json)
+    if (problem) {
+      throw new QvacErrorRAG({ code: ERR_CODES.INVALID_INPUT, adds: `document '${id}' ${problem}` })
+    }
   }
-  const problem = metadataProblem(json)
-  if (problem) {
-    throw new QvacErrorRAG({ code: ERR_CODES.INVALID_INPUT, adds: `document '${id}' ${problem}` })
+  if (memory !== undefined) {
+    if (json && ASM_METADATA_KEY in json) {
+      throw new QvacErrorRAG({
+        code: ERR_CODES.INVALID_INPUT,
+        adds: `document '${id}' cannot specify both 'memory' and reserved metadata key '${ASM_METADATA_KEY}'`
+      })
+    }
+    return attachMemoryMetadata(json, memory)
+  }
+  if (json && ASM_METADATA_KEY in json) {
+    json[ASM_METADATA_KEY] = parseStoredEnvelope(
+      json[ASM_METADATA_KEY],
+      `document '${id}' metadata.${ASM_METADATA_KEY}`
+    )
   }
   return json
 }
@@ -255,7 +294,11 @@ function parseDocument(input: unknown, path: string): ParsedDocument {
     const doc = parseWith(textDocumentSchema, input, path)
     return {
       kind: 'text',
-      document: { id: doc.id, metadata: toJsonMetadata(doc.id, doc.metadata), text: doc.text }
+      document: {
+        id: doc.id,
+        metadata: toJsonMetadata(doc.id, doc.metadata, doc.memory),
+        text: doc.text
+      }
     }
   }
 
@@ -278,7 +321,7 @@ function parseDocument(input: unknown, path: string): ParsedDocument {
       kind: 'chunked',
       document: {
         id: doc.id,
-        metadata: toJsonMetadata(doc.id, doc.metadata),
+        metadata: toJsonMetadata(doc.id, doc.metadata, doc.memory),
         chunks: doc.chunks.map((chunk, ordinal) => ({
           id: ids[ordinal],
           content: chunk.content,
@@ -297,7 +340,7 @@ function parseDocument(input: unknown, path: string): ParsedDocument {
     kind: 'embedded',
     document: {
       id: doc.id,
-      metadata: toJsonMetadata(doc.id, doc.metadata),
+      metadata: toJsonMetadata(doc.id, doc.metadata, doc.memory),
       spaceId: doc.spaceId,
       chunks: doc.chunks.map((chunk, ordinal) => {
         const spaceId = chunk.spaceId ?? doc.spaceId
@@ -364,6 +407,7 @@ export type ValidSearch = {
   k: number
   perDocument?: number
   minScore?: number
+  includeRetired?: boolean
   signal?: AbortSignal
 } & ({ vector: Float32Array; spaceId: string; query?: undefined } | { query: string })
 
@@ -371,8 +415,8 @@ export function parseSearch(params: unknown): ValidSearch {
   if (hasKey(params, 'query')) {
     const parsed = textSearchSchema.safeParse(params)
     if (!parsed.success) throw invalidInput(parsed.error)
-    const { scope, query, k, perDocument, minScore, signal } = parsed.data
-    return { scope, query, k, perDocument, minScore, signal }
+    const { scope, query, k, perDocument, minScore, includeRetired, signal } = parsed.data
+    return { scope, query, k, perDocument, minScore, includeRetired, signal }
   }
   const parsed = searchSchema.safeParse(params)
   if (!parsed.success) throw invalidInput(parsed.error)
@@ -383,6 +427,7 @@ export function parseSearch(params: unknown): ValidSearch {
     k: parsed.data.k,
     perDocument: parsed.data.perDocument,
     minScore: parsed.data.minScore,
+    includeRetired: parsed.data.includeRetired,
     signal: parsed.data.signal
   }
 }
@@ -400,10 +445,29 @@ const scopedReadSchema = z.object(readFields).strict()
 
 const listFields = {
   after: name.optional(),
-  limit: z.number().int().positive().max(MAX_PAGE).optional()
+  limit: z.number().int().positive().max(MAX_PAGE).optional(),
+  includeRetired: z.boolean().optional()
 }
 const listSchema = z.object({ namespace: name, ...listFields }).strict()
 const scopedListSchema = z.object(listFields).strict().optional()
+
+const wellFormedReason = z
+  .string()
+  .min(1)
+  .refine(isWellFormed, 'must not contain lone UTF-16 surrogates')
+
+const retireSchema = z
+  .object({
+    namespace: name,
+    documentId: name,
+    reason: wellFormedReason,
+    superseded_by: name.optional(),
+    retired_by: wellFormedReason.optional(),
+    candidate_act_id: wellFormedReason.optional()
+  })
+  .strict()
+
+const readMemoryAuditSchema = z.object({ namespace: name, documentId: name }).strict()
 
 export interface ValidRead {
   documentId: string
@@ -415,6 +479,7 @@ export interface ValidRead {
 export interface ValidList {
   after?: string
   limit: number
+  includeRetired?: boolean
 }
 
 export function parseReadDocument(params: unknown): ValidRead & { namespace: string } {
@@ -446,14 +511,36 @@ function toValidRead(data: {
 export function parseListDocuments(params: unknown): ValidList & { namespace: string } {
   const parsed = listSchema.safeParse(params)
   if (!parsed.success) throw invalidInput(parsed.error)
-  const { namespace, after, limit } = parsed.data
-  return { namespace, after, limit: limit ?? 100 }
+  const { namespace, after, limit, includeRetired } = parsed.data
+  return { namespace, after, limit: limit ?? 100, includeRetired }
 }
 
 export function parseScopedListDocuments(params: unknown): ValidList {
   const parsed = scopedListSchema.safeParse(params)
   if (!parsed.success) throw invalidInput(parsed.error)
-  return { after: parsed.data?.after, limit: parsed.data?.limit ?? 100 }
+  return {
+    after: parsed.data?.after,
+    limit: parsed.data?.limit ?? 100,
+    includeRetired: parsed.data?.includeRetired
+  }
+}
+
+export function parseRetireDocument(params: unknown): RetireDocumentParams {
+  const parsed = retireSchema.safeParse(params)
+  if (!parsed.success) throw invalidInput(parsed.error)
+  if (parsed.data.superseded_by === parsed.data.documentId) {
+    throw new QvacErrorRAG({
+      code: ERR_CODES.INVALID_INPUT,
+      adds: `document '${parsed.data.documentId}' cannot supersede itself`
+    })
+  }
+  return parsed.data
+}
+
+export function parseReadMemoryAudit(params: unknown): ReadMemoryAuditParams {
+  const parsed = readMemoryAuditSchema.safeParse(params)
+  if (!parsed.success) throw invalidInput(parsed.error)
+  return parsed.data
 }
 
 const exportSchema = z

@@ -72,3 +72,63 @@ export declare function encodeFitProcessRequest(config: FitConfig): string;
 export declare function encodeFitLlamaProcessRequest(loadKind: LlamaLoadKind, config: FitLlamaProcessConfig): string;
 export declare function parseFitProcessResponse(value: unknown): FitProcessResponse;
 export declare function resolveFitProcessRunnerPath(): string;
+export declare const CANONICAL_FIT_METADATA_SCHEMA_VERSION: 1;
+export interface CanonicalFitProjectionRow {
+    name: string;
+    totalBytes: number;
+    freeBytes: number;
+    marginBytes: number;
+    modelBytes: number;
+    contextBytes: number;
+    computeBytes: number;
+}
+export interface CanonicalFitBuftOverride {
+    pattern: string;
+    bufferType: string;
+}
+export interface CanonicalFitPlan {
+    nGpuLayers: number;
+    nCtx: number;
+    nBatch: number;
+    nUbatch: number;
+    tensorSplit: number[];
+    buftOverrides: CanonicalFitBuftOverride[];
+    splitMode: number;
+    mainGpu: number;
+    typeK: number;
+    typeV: number;
+    flashAttnType: number;
+}
+export interface CanonicalModelFitMetadata {
+    schemaVersion: typeof CANONICAL_FIT_METADATA_SCHEMA_VERSION;
+    status: 0 | 1 | 2;
+    fits: boolean;
+    reason: string;
+    deviceInventory: {
+        maxDevices: number;
+        nDevices: number;
+        nGpuDevices: number;
+        projection?: CanonicalFitProjectionRow[];
+    };
+    plan?: CanonicalFitPlan;
+}
+export interface CanonicalModelFitEnvelope {
+    fitMetadata: CanonicalModelFitMetadata;
+    canonicalJson: string;
+}
+/**
+ * Deterministic canonical JSON serialization for fit metadata values.
+ * Object keys are sorted lexicographically by UTF-16 code unit, `-0` is
+ * normalized to `0`, and non-finite numbers or non-plain objects fail closed.
+ */
+export declare function canonicalizeFitMetadata(value: unknown): string;
+/**
+ * Converts a validated `FitResult` or `FitLlamaResult` into the canonical
+ * `registry-server` fit metadata representation.
+ */
+export declare function toCanonicalRegistryFitMetadata(result: FitLlamaResult): CanonicalModelFitMetadata;
+/**
+ * Produces the canonical `registry-server` fit metadata object alongside its
+ * deterministic canonical JSON encoding.
+ */
+export declare function formatRegistryFitMetadata(result: FitLlamaResult): CanonicalModelFitEnvelope;

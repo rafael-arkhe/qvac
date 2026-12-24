@@ -37,6 +37,8 @@ import {
   parseListDocuments,
   parseNamespaceName,
   parseReadDocument,
+  parseReadMemoryAudit,
+  parseRetireDocument,
   parseScopedListDocuments,
   parseScopedReadDocument,
   parseSearch,
@@ -58,12 +60,18 @@ import {
   newLineageId,
   hashContent,
   readNamespace,
+  retireDocument as retireDocumentRow,
   storageOf,
   withSnapshot,
   writeGeneration
 } from './writes.js'
 import { clearUnlinked, withTransaction } from './db/transactions.js'
-import { listDocumentPage, outOfScope, readDocumentPage } from './documents.js'
+import {
+  listDocumentPage,
+  outOfScope,
+  readDocumentPage,
+  readMemoryAudit as readMemoryAuditRow
+} from './documents.js'
 import { dropNamespaceRows, listNamespaceSummaries } from './namespaces.js'
 import { exportFrames } from './transfer/export.js'
 import { importStream } from './transfer/import.js'
@@ -117,10 +125,14 @@ import type {
   IngestParams,
   IngestResult,
   ListDocumentsParams,
+  MemoryAuditTrail,
   NamespaceInfo,
   NamespaceSummary,
   Rag,
   ReadDocumentParams,
+  ReadMemoryAuditParams,
+  RetireDocumentParams,
+  RetireDocumentResult,
   ScopedListDocumentsParams,
   ScopedRag,
   ScopedReadDocumentParams,
@@ -652,6 +664,17 @@ export function createRag(options: CreateRagOptions): Rag {
     })
   }
 
+  async function retireDocument(params: RetireDocumentParams): Promise<RetireDocumentResult> {
+    const { namespace, documentId, ...details } = parseRetireDocument(params)
+    const indexRegistry = registry()
+    return await withTransaction(database(), async (tx) => {
+      const { ns, space } = await readNamespace(tx, namespace)
+      const document = await tx.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+      if (!document) throw outOfScope(namespace, documentId)
+      return await retireDocumentRow(tx, indexRegistry, ns, space, document, details)
+    })
+  }
+
   // A direct caller names documents explicitly, so an unknown one is an error.
   async function search(params: SearchParams): Promise<SearchHit[]> {
     const request = parseSearch(params)
@@ -663,6 +686,7 @@ export function createRag(options: CreateRagOptions): Rag {
       strict: true,
       perDocument: request.perDocument,
       minScore: request.minScore,
+      includeRetired: request.includeRetired,
       signal: request.signal
     })
   }
@@ -672,6 +696,14 @@ export function createRag(options: CreateRagOptions): Rag {
     return await withSnapshot(database(), async (reader) => {
       await getNamespace(reader, namespace)
       return await readDocumentPage(reader, namespace, request)
+    })
+  }
+
+  async function readMemoryAudit(params: ReadMemoryAuditParams): Promise<MemoryAuditTrail> {
+    const { namespace, documentId } = parseReadMemoryAudit(params)
+    return await withSnapshot(database(), async (reader) => {
+      await getNamespace(reader, namespace)
+      return await readMemoryAuditRow(reader, namespace, documentId)
     })
   }
 
@@ -831,6 +863,7 @@ export function createRag(options: CreateRagOptions): Rag {
           strict: false,
           perDocument: request.perDocument,
           minScore: request.minScore,
+          includeRetired: request.includeRetired,
           signal: request.signal
         })
       }
@@ -906,8 +939,10 @@ export function createRag(options: CreateRagOptions): Rag {
     createNamespace: (params) => track(() => createNamespace(params)),
     ingest: (params, options) => track(() => ingest(params, options)),
     deleteDocuments: (params) => track(() => deleteDocuments(params)),
+    retireDocument: (params) => track(() => retireDocument(params)),
     search: (params) => track(() => search(params)),
     readDocument: (params) => track(() => readDocument(params)),
+    readMemoryAudit: (params) => track(() => readMemoryAudit(params)),
     listDocuments: (params) => track(() => listDocuments(params)),
     exportNamespace,
     importNamespace: (params, options) => track(() => importNamespace(params, options)),
