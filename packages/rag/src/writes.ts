@@ -16,6 +16,7 @@ import {
   F16_MAX,
   MAX_NATIVE_ID,
   decodeNativeId,
+  decodeVectorInto,
   encodeNativeId,
   encodeVector,
   packNativeIds
@@ -140,6 +141,7 @@ export async function retireDocument(
   tx: HyperDBTransaction,
   indexes: IndexRegistry,
   ns: NamespaceRecord,
+  space: SpaceRecord,
   document: DocumentRecord,
   params: Omit<RetireDocumentParams, 'namespace' | 'documentId'>
 ): Promise<RetireDocumentResult> {
@@ -164,19 +166,7 @@ export async function retireDocument(
   const problem = rowSizeProblem(namespace, documentId, updatedMetadata, [], 0)
   if (problem) throw new QvacErrorRAG({ code: ERR_CODES.INVALID_INPUT, adds: problem })
 
-  const key = { namespace, documentId, generation }
-  const chunks = await tx.find<ChunkRecord>(CHUNKS, { gte: key, lte: key }).toArray()
-  const contentHash = hashContent(
-    ns.spaceId,
-    updatedMetadata,
-    chunks.map((chunk) => ({
-      id: chunk.chunkId,
-      content: chunk.content,
-      metadataJson: chunk.metadataJson
-    })),
-    []
-  )
-
+  const contentHash = await recomputeContentHash(tx, ns, space, document, updatedMetadata)
   const revision = ns.revision + 1
   await tx.insert(DOCUMENTS, {
     ...document,
@@ -190,6 +180,35 @@ export async function retireDocument(
   await tx.flush()
   await indexes.apply(namespace, revision, [], () => new Float32Array(0), [])
   return { documentId, generation, revision, status: 'retired', retirement }
+}
+
+async function recomputeContentHash(
+  tx: HyperDBTransaction,
+  ns: NamespaceRecord,
+  space: SpaceRecord,
+  document: DocumentRecord,
+  nextMetadata: Record<string, unknown>
+): Promise<string> {
+  const { namespace, documentId, generation } = document
+  const key = { namespace, documentId, generation }
+  const storedChunks = await tx.find<ChunkRecord>(CHUNKS, { gte: key, lte: key }).toArray()
+  const encoding = encodingOf(ns)
+  const dims = space.dimensions
+  const chunkInputs = storedChunks.map((chunk) => ({
+    id: chunk.chunkId,
+    content: chunk.content,
+    metadataJson: chunk.metadataJson
+  }))
+  const withoutVectors = hashContent(space.spaceId, document.metadata, chunkInputs, [])
+  if (document.contentHash === withoutVectors) {
+    return hashContent(space.spaceId, nextMetadata, chunkInputs, [])
+  }
+  const vectors = storedChunks.map((chunk) => {
+    const vector = new Float32Array(dims)
+    decodeVectorInto(chunk.vector, vector, 0, dims, encoding)
+    return vector
+  })
+  return hashContent(space.spaceId, nextMetadata, chunkInputs, vectors)
 }
 
 // Removes a document and records `generation` (its own unless a later one is

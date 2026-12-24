@@ -15,6 +15,7 @@ import {
   ASM_METADATA_KEY,
   attachMemoryMetadata,
   memoryMetadataInputSchema,
+  parseStoredEnvelope,
   type MemoryMetadataInput,
   type ReadMemoryAuditParams,
   type RetireDocumentParams
@@ -225,6 +226,12 @@ function toJsonMetadata(
       })
     }
     return attachMemoryMetadata(json, memory)
+  }
+  if (json && ASM_METADATA_KEY in json) {
+    json[ASM_METADATA_KEY] = parseStoredEnvelope(
+      json[ASM_METADATA_KEY],
+      `document '${id}' metadata.${ASM_METADATA_KEY}`
+    )
   }
   return json
 }

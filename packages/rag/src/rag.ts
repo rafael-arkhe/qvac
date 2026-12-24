@@ -668,10 +668,10 @@ export function createRag(options: CreateRagOptions): Rag {
     const { namespace, documentId, ...details } = parseRetireDocument(params)
     const indexRegistry = registry()
     return await withTransaction(database(), async (tx) => {
-      const ns = await getNamespace(tx, namespace)
+      const { ns, space } = await readNamespace(tx, namespace)
       const document = await tx.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
       if (!document) throw outOfScope(namespace, documentId)
-      return await retireDocumentRow(tx, indexRegistry, ns, document, details)
+      return await retireDocumentRow(tx, indexRegistry, ns, space, document, details)
     })
   }
 

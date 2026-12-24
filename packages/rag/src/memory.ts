@@ -179,6 +179,28 @@ const storedMemoryEnvelopeSchema = z
     retirement_history: z.array(memoryRetirementRecordSchema)
   })
   .strict()
+  .superRefine((value, ctx) => {
+    if (value.status === 'retired' && value.retirement === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['retirement'],
+        message: 'retirement record is required when status is retired'
+      })
+    }
+    if (value.status === 'active' && value.retirement !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['retirement'],
+        message: 'retirement record is only allowed when status is retired'
+      })
+    }
+  })
+
+export function parseStoredEnvelope(input: unknown, path = ASM_METADATA_KEY): StoredMemoryEnvelope {
+  const parsed = storedMemoryEnvelopeSchema.safeParse(input)
+  if (!parsed.success) throw fromZodError(ERR_CODES.INVALID_INPUT, parsed.error, path)
+  return parsed.data
+}
 
 export function parseMemoryMetadata(input: unknown, path = 'memory'): MemoryMetadataInput {
   const parsed = memoryMetadataInputSchema.safeParse(input)
