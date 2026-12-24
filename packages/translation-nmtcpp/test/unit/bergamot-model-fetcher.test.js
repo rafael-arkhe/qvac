@@ -139,7 +139,7 @@ test('downloadBergamotFromFirefox rejects path traversal in record metadata with
 
   try {
     await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: mockFetch }),
+      () => downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: mockFetch }),
       /unsafe|traversal/i,
       'rejects traversal filename in record.name'
     )
@@ -179,7 +179,7 @@ test('downloadBergamotFromFirefox rejects unsafe attachment.location values', as
 
   try {
     await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: mockFetch }),
+      () => downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: mockFetch }),
       /unsafe|location/i,
       'rejects traversal in attachment.location'
     )
@@ -215,7 +215,7 @@ test('downloadBergamotFromFirefox fails closed when attachment hash is missing o
     }
 
     await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: missingHashFetch }),
+      () => downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: missingHashFetch }),
       /sha-?256|hash/i,
       'rejects missing attachment.hash'
     )
@@ -241,7 +241,7 @@ test('downloadBergamotFromFirefox fails closed when attachment hash is missing o
     }
 
     await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: wrongHashFetch }),
+      () => downloadBergamotFromFirefox('en', 'fr', destDir, { fetch: wrongHashFetch }),
       /sha-?256|mismatch/i,
       'rejects mismatched SHA-256 hash'
     )
@@ -262,11 +262,12 @@ test('downloadBergamotFromFirefox enforces maxFileBytes cap on metadata, headers
   try {
     t.ok(DEFAULT_MAX_FILE_BYTES > 0, 'exports positive default cap')
 
-    await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, {
-        fetch: () => Promise.resolve(makeRecordsResponse([])),
-        maxFileBytes: 0
-      }),
+    await t.exception.all(
+      () =>
+        downloadBergamotFromFirefox('en', 'fr', destDir, {
+          fetch: () => Promise.resolve(makeRecordsResponse([])),
+          maxFileBytes: 0
+        }),
       /maxFileBytes/i,
       'rejects non-positive maxFileBytes'
     )
@@ -294,10 +295,11 @@ test('downloadBergamotFromFirefox enforces maxFileBytes cap on metadata, headers
     }
 
     await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, {
-        fetch: metadataCapFetch,
-        maxFileBytes: 2048
-      }),
+      () =>
+        downloadBergamotFromFirefox('en', 'fr', destDir, {
+          fetch: metadataCapFetch,
+          maxFileBytes: 2048
+        }),
       /exceeds|limit|maxFileBytes/i,
       'rejects attachment.size exceeding maxFileBytes before fetching'
     )
@@ -323,10 +325,11 @@ test('downloadBergamotFromFirefox enforces maxFileBytes cap on metadata, headers
     }
 
     await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, {
-        fetch: headerCapFetch,
-        maxFileBytes: 2048
-      }),
+      () =>
+        downloadBergamotFromFirefox('en', 'fr', destDir, {
+          fetch: headerCapFetch,
+          maxFileBytes: 2048
+        }),
       /exceeds|limit|maxFileBytes/i,
       'rejects content-length exceeding maxFileBytes'
     )
@@ -351,10 +354,11 @@ test('downloadBergamotFromFirefox enforces maxFileBytes cap on metadata, headers
     }
 
     await t.exception(
-      downloadBergamotFromFirefox('en', 'fr', destDir, {
-        fetch: bodyCapFetch,
-        maxFileBytes: 2048
-      }),
+      () =>
+        downloadBergamotFromFirefox('en', 'fr', destDir, {
+          fetch: bodyCapFetch,
+          maxFileBytes: 2048
+        }),
       /exceeds|limit|maxFileBytes/i,
       'rejects downloaded payload exceeding maxFileBytes'
     )
