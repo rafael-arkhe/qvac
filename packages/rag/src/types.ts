@@ -364,6 +364,8 @@ export type SearchParams = (VectorQuery | TextQuery) & {
   k: number
   perDocument?: number
   minScore?: number
+  // Explicit optional ASM metadata filter; omitted preserves unfiltered search.
+  filter?: SearchAsmFilter
   // Checked between scan batches; an aborted search fails with OPERATION_CANCELLED.
   signal?: AbortSignal
 }
@@ -374,6 +376,7 @@ export type ScopedSearchParams = (VectorQuery | TextQuery) & {
   k: number
   perDocument?: number
   minScore?: number
+  filter?: SearchAsmFilter
   signal?: AbortSignal
 }
 
@@ -551,6 +554,10 @@ export interface Rag {
   createNamespace(params: CreateNamespaceParams): Promise<NamespaceInfo>
   ingest(params: IngestParams, options?: IngestOptions): Promise<IngestResult>
   deleteDocuments(params: DeleteDocumentsParams): Promise<DeleteDocumentsResult>
+  updateDocumentUncertainty(
+    params: UpdateDocumentUncertaintyParams
+  ): Promise<UpdateDocumentUncertaintyResult>
+  retireDocument(params: RetireDocumentParams): Promise<RetireDocumentResult>
   search(params: SearchParams): Promise<SearchHit[]>
   readDocument(params: ReadDocumentParams): Promise<DocumentPage>
   listDocuments(params: ListDocumentsParams): Promise<DocumentListPage>

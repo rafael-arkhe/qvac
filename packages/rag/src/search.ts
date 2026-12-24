@@ -9,7 +9,14 @@ import {
 } from './db/records.js'
 import type { HyperDBReader } from './db/db-types.js'
 import { selectDiverse } from './diversify.js'
-import type { SearchCitation, SearchHit, SearchScope, VectorEncoding } from './types.js'
+import { extractAsmMetadata, isDocumentRetired } from './documents.js'
+import type {
+  SearchAsmFilter,
+  SearchCitation,
+  SearchHit,
+  SearchScope,
+  VectorEncoding
+} from './types.js'
 
 // Rows decoded and scored per step. Memory stays bounded by this and by k (with
 // `perDocument`, k documents of at most `perDocument` hits each).
@@ -27,6 +34,8 @@ export interface SearchOptions {
   perDocument?: number
   // Hits scoring below it are dropped before `perDocument` and `k` apply.
   minScore?: number
+  // Explicit optional ASM metadata filter; omitted preserves unfiltered search.
+  filter?: SearchAsmFilter
 }
 
 interface Ranked {
@@ -53,7 +62,7 @@ export async function scanSearch(
   checkQuery(space, scope, { vector: query, spaceId })
   if (scope.documentIds !== undefined && scope.documentIds.length === 0) return []
 
-  const ranges = await resolveRanges(reader, scope, options.strict)
+  const ranges = await resolveRanges(reader, scope, options.strict, options.filter)
   const cosine = space.metric === 'cosine'
   const queryNorm = cosine ? norm(query, 0, query.length) : 1
   const dims = space.dimensions
@@ -244,13 +253,66 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+export function hasActiveAsmFilter(filter: SearchAsmFilter | undefined): boolean {
+  return (
+    filter !== undefined && (filter.excludeRetired === true || filter.maxUncertainty !== undefined)
+  )
+}
+
+export function matchesAsmFilter(document: DocumentRecord, filter: SearchAsmFilter): boolean {
+  if (filter.excludeRetired === true && isDocumentRetired(document.metadata)) {
+    return false
+  }
+  if (filter.maxUncertainty !== undefined) {
+    const uncertainty = extractAsmMetadata(document.metadata)?.uncertainty
+    if (uncertainty !== undefined && uncertainty.score > filter.maxUncertainty) {
+      return false
+    }
+  }
+  return true
+}
+
+export async function resolveFilteredDocuments(
+  reader: HyperDBReader,
+  scope: SearchScope,
+  strict: boolean,
+  filter: SearchAsmFilter
+): Promise<DocumentRecord[]> {
+  if (scope.documentIds !== undefined) {
+    const documents = await resolveDocuments(reader, scope, strict)
+    return documents.filter((document) => matchesAsmFilter(document, filter))
+  }
+  const { namespace } = scope
+  const matched: DocumentRecord[] = []
+  for await (const document of reader.find<DocumentRecord>(DOCUMENTS, {
+    gte: { namespace },
+    lte: { namespace }
+  })) {
+    if (matchesAsmFilter(document, filter)) matched.push(document)
+  }
+  return matched
+}
+
 // Resolves the scope to key ranges over current-generation chunks.
 async function resolveRanges(
   reader: HyperDBReader,
   scope: SearchScope,
-  strict: boolean
+  strict: boolean,
+  filter?: SearchAsmFilter
 ): Promise<object[]> {
   const { namespace, documentIds } = scope
+  if (hasActiveAsmFilter(filter)) {
+    const documents = await resolveFilteredDocuments(
+      reader,
+      scope,
+      strict,
+      filter as SearchAsmFilter
+    )
+    return documents.map((document) => {
+      const key = { namespace, documentId: document.documentId, generation: document.generation }
+      return { gte: key, lte: key }
+    })
+  }
   if (documentIds === undefined) {
     return [{ gte: { namespace }, lte: { namespace } }]
   }

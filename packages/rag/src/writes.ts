@@ -7,6 +7,7 @@ import {
   F16_MAX,
   MAX_NATIVE_ID,
   decodeNativeId,
+  decodeVectorInto,
   encodeNativeId,
   encodeVector,
   packNativeIds
@@ -24,11 +25,19 @@ import {
   type NamespaceRecord,
   type SpaceRecord
 } from './db/records.js'
+import { markRetiredMetadata, mergeUncertaintyMetadata } from './documents.js'
+import { rowSizeProblem } from './limits.js'
 import { DEFAULT_INDEX_STORAGE, type IndexRegistry } from './vector-index/registry.js'
 import { TURBOVEC_MAX_COMPONENT } from './vector-index/native.js'
 import type { ValidDocument } from './input.js'
 import type { HyperDBInstance, HyperDBReader, HyperDBTransaction } from './db/db-types.js'
-import type { IndexStorage, VectorEncoding } from './types.js'
+import type {
+  AsmDocumentMetadata,
+  AsmRetirementMetadata,
+  AsmUncertaintyMetadata,
+  IndexStorage,
+  VectorEncoding
+} from './types.js'
 
 // Writes `document` as `generation`, replacing `previous` when there is one,
 // and commits the batch. Shared by ingest and import, so both keep native
@@ -92,6 +101,94 @@ export async function writeGeneration(
   await tx.flush()
   await indexes.apply(namespace, revision, added, () => concatEmbeddings(document), removed)
   return { revision, removedChunks: removed.length }
+}
+
+// Non-destructively updates ASM uncertainty metadata on an existing document.
+// Preserves generation, chunks, native IDs and index rows without writing tombstones.
+export async function updateDocumentUncertainty(
+  tx: HyperDBTransaction,
+  indexes: IndexRegistry,
+  ns: NamespaceRecord,
+  space: SpaceRecord,
+  document: DocumentRecord,
+  uncertainty: AsmUncertaintyMetadata
+): Promise<{ revision: number; asm: AsmDocumentMetadata }> {
+  const { metadata, asm } = mergeUncertaintyMetadata(document.metadata, uncertainty)
+  const { revision } = await writeDocumentMetadata(tx, indexes, ns, space, document, metadata)
+  return { revision, asm }
+}
+
+// Non-destructively marks an existing document as retired in ASM metadata.
+// Chunks, native IDs and generation remain persisted and no tombstone is created.
+export async function retireDocument(
+  tx: HyperDBTransaction,
+  indexes: IndexRegistry,
+  ns: NamespaceRecord,
+  space: SpaceRecord,
+  document: DocumentRecord,
+  retirement: AsmRetirementMetadata,
+  uncertainty?: AsmUncertaintyMetadata
+): Promise<{ revision: number; asm: AsmDocumentMetadata }> {
+  const { metadata, asm } = markRetiredMetadata(document.metadata, retirement, uncertainty)
+  const { revision } = await writeDocumentMetadata(tx, indexes, ns, space, document, metadata)
+  return { revision, asm }
+}
+
+async function writeDocumentMetadata(
+  tx: HyperDBTransaction,
+  indexes: IndexRegistry,
+  ns: NamespaceRecord,
+  space: SpaceRecord,
+  document: DocumentRecord,
+  nextMetadata: Record<string, unknown>
+): Promise<{ revision: number }> {
+  const namespace = ns.name
+  const problem = rowSizeProblem(namespace, document.documentId, nextMetadata, [], 0)
+  if (problem) throw new QvacErrorRAG({ code: ERR_CODES.INVALID_INPUT, adds: problem })
+
+  const contentHash = await recomputeContentHash(tx, ns, space, document, nextMetadata)
+  const revision = ns.revision + 1
+  await tx.insert(DOCUMENTS, {
+    ...document,
+    contentHash,
+    metadata: nextMetadata,
+    updatedAt: new Date(),
+    revision
+  })
+  await appendMutation(tx, ns, [], [], ns.nextNativeId)
+  await indexes.prune(tx, namespace)
+  await tx.flush()
+  await indexes.apply(namespace, revision, [], () => new Float32Array(0), [])
+  return { revision }
+}
+
+async function recomputeContentHash(
+  tx: HyperDBTransaction,
+  ns: NamespaceRecord,
+  space: SpaceRecord,
+  document: DocumentRecord,
+  nextMetadata: Record<string, unknown>
+): Promise<string> {
+  const { namespace, documentId, generation } = document
+  const key = { namespace, documentId, generation }
+  const storedChunks = await tx.find<ChunkRecord>(CHUNKS, { gte: key, lte: key }).toArray()
+  const encoding = encodingOf(ns)
+  const dims = space.dimensions
+  const chunkInputs = storedChunks.map((chunk) => ({
+    id: chunk.chunkId,
+    content: chunk.content,
+    metadataJson: chunk.metadataJson
+  }))
+  const withoutVectors = hashContent(space.spaceId, document.metadata, chunkInputs, [])
+  if (document.contentHash === withoutVectors) {
+    return hashContent(space.spaceId, nextMetadata, chunkInputs, [])
+  }
+  const vectors = storedChunks.map((chunk) => {
+    const vector = new Float32Array(dims)
+    decodeVectorInto(chunk.vector, vector, 0, dims, encoding)
+    return vector
+  })
+  return hashContent(space.spaceId, nextMetadata, chunkInputs, vectors)
 }
 
 // Removes a document and records `generation` (its own unless a later one is

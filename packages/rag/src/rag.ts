@@ -37,9 +37,11 @@ import {
   parseListDocuments,
   parseNamespaceName,
   parseReadDocument,
+  parseRetireDocument,
   parseScopedListDocuments,
   parseScopedReadDocument,
   parseSearch,
+  parseUpdateDocumentUncertainty,
   checkRows,
   parseVectorEncoding,
   type ParsedDocument,
@@ -58,7 +60,9 @@ import {
   newLineageId,
   hashContent,
   readNamespace,
+  retireDocument as persistRetiredDocument,
   storageOf,
+  updateDocumentUncertainty as persistDocumentUncertainty,
   withSnapshot,
   writeGeneration
 } from './writes.js'
@@ -121,13 +125,17 @@ import type {
   NamespaceSummary,
   Rag,
   ReadDocumentParams,
+  RetireDocumentParams,
+  RetireDocumentResult,
   ScopedListDocumentsParams,
   ScopedRag,
   ScopedReadDocumentParams,
   ScopedSearchParams,
   SearchHit,
   SearchParams,
-  SearchScope
+  SearchScope,
+  UpdateDocumentUncertaintyParams,
+  UpdateDocumentUncertaintyResult
 } from './types.js'
 
 const CORE_NAME = 'qvac-rag'
@@ -652,6 +660,61 @@ export function createRag(options: CreateRagOptions): Rag {
     })
   }
 
+  async function updateDocumentUncertainty(
+    params: UpdateDocumentUncertaintyParams
+  ): Promise<UpdateDocumentUncertaintyResult> {
+    const { namespace, documentId, uncertainty } = parseUpdateDocumentUncertainty(params)
+    const indexRegistry = registry()
+    return await withTransaction(database(), async (tx) => {
+      const { ns, space } = await readNamespace(tx, namespace)
+      const document = await tx.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+      if (!document) throw outOfScope(namespace, documentId)
+      const { revision, asm } = await persistDocumentUncertainty(
+        tx,
+        indexRegistry,
+        ns,
+        space,
+        document,
+        uncertainty
+      )
+      return {
+        namespace,
+        documentId,
+        generation: document.generation,
+        chunkCount: document.chunkCount,
+        revision,
+        asm
+      }
+    })
+  }
+
+  async function retireDocument(params: RetireDocumentParams): Promise<RetireDocumentResult> {
+    const { namespace, documentId, retirement, uncertainty } = parseRetireDocument(params)
+    const indexRegistry = registry()
+    return await withTransaction(database(), async (tx) => {
+      const { ns, space } = await readNamespace(tx, namespace)
+      const document = await tx.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+      if (!document) throw outOfScope(namespace, documentId)
+      const { revision, asm } = await persistRetiredDocument(
+        tx,
+        indexRegistry,
+        ns,
+        space,
+        document,
+        retirement,
+        uncertainty
+      )
+      return {
+        namespace,
+        documentId,
+        generation: document.generation,
+        chunkCount: document.chunkCount,
+        revision,
+        asm
+      }
+    })
+  }
+
   // A direct caller names documents explicitly, so an unknown one is an error.
   async function search(params: SearchParams): Promise<SearchHit[]> {
     const request = parseSearch(params)
@@ -663,6 +726,7 @@ export function createRag(options: CreateRagOptions): Rag {
       strict: true,
       perDocument: request.perDocument,
       minScore: request.minScore,
+      filter: request.filter,
       signal: request.signal
     })
   }
@@ -831,6 +895,7 @@ export function createRag(options: CreateRagOptions): Rag {
           strict: false,
           perDocument: request.perDocument,
           minScore: request.minScore,
+          filter: request.filter,
           signal: request.signal
         })
       }
@@ -906,6 +971,8 @@ export function createRag(options: CreateRagOptions): Rag {
     createNamespace: (params) => track(() => createNamespace(params)),
     ingest: (params, options) => track(() => ingest(params, options)),
     deleteDocuments: (params) => track(() => deleteDocuments(params)),
+    updateDocumentUncertainty: (params) => track(() => updateDocumentUncertainty(params)),
+    retireDocument: (params) => track(() => retireDocument(params)),
     search: (params) => track(() => search(params)),
     readDocument: (params) => track(() => readDocument(params)),
     listDocuments: (params) => track(() => listDocuments(params)),

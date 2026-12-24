@@ -13,8 +13,10 @@ import {
   checkQuery,
   checkStoredVector,
   dot,
+  hasActiveAsmFilter,
   norm,
   resolveDocuments,
+  resolveFilteredDocuments,
   scanSearch,
   sortHits,
   throwIfAborted,
@@ -69,11 +71,14 @@ export async function indexSearch(
   if (scope.documentIds !== undefined && scope.documentIds.length === 0) return []
 
   const { namespace } = scope
+  const filtered = hasActiveAsmFilter(options.filter)
   let allowed: Set<string> | null = null
   let allowlist: BigUint64Array | null = null
   let documents: DocumentRecord[] = []
-  if (scope.documentIds !== undefined) {
-    documents = await resolveDocuments(reader, scope, options.strict)
+  if (scope.documentIds !== undefined || filtered) {
+    documents = filtered
+      ? await resolveFilteredDocuments(reader, scope, options.strict, options.filter!)
+      : await resolveDocuments(reader, scope, options.strict)
     allowed = new Set(documents.map((document) => document.documentId))
     allowlist = await nativeIdsOf(reader, documents)
     if (allowlist.length === 0) return []
@@ -131,7 +136,7 @@ export async function indexSearch(
     return { hits: sortHits(hits, scope), available, pastFloor }
   }
 
-  const listed = scope.documentIds === undefined ? null : documents
+  const listed = scope.documentIds === undefined && !filtered ? null : documents
   let pool = perDocument === undefined ? k : Math.max(k, Math.min(MAX_POOL, k * POOL_GROWTH))
   let selected: SearchHit[]
   for (;;) {
