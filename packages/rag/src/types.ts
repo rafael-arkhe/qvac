@@ -1,4 +1,39 @@
 import type { Corestore } from './db/db-types.js'
+import type {
+  ConfidenceInterval,
+  EpistemicClassification,
+  MemoryEntry,
+  MemoryMetadataInput,
+  MemoryProvenance,
+  MemoryRetirementRecord,
+  MemoryStatus,
+  ReadMemoryAuditParams,
+  RetireDocumentParams,
+  RetireDocumentResult,
+  ScopedReadMemoryAuditParams,
+  UncertaintyMetadata
+} from './memory.js'
+
+export type {
+  ConfidenceInterval,
+  EpistemicClassification,
+  MemoryEntry,
+  MemoryMetadataInput,
+  MemoryProvenance,
+  MemoryRetirementRecord,
+  MemoryStatus,
+  ReadMemoryAuditParams,
+  RetireDocumentParams,
+  RetireDocumentResult,
+  ScopedReadMemoryAuditParams,
+  UncertaintyMetadata
+}
+
+export interface MemoryAuditTrail {
+  entry: MemoryEntry
+  chunks: DocumentChunk[]
+  metadata?: Record<string, unknown>
+}
 
 export type EmbeddingMetric = 'dot' | 'cosine'
 
