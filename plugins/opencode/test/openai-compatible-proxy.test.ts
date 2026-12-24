@@ -631,3 +631,82 @@ test('proxy flushes final partial think-tag text before SSE done', async () => {
     await upstreamServer.close()
   }
 })
+
+test(
+  'proxy rejects requests with Content-Length exceeding maxRequestBodyBytes with 413 without touching upstream',
+  { timeout: 5_000 },
+  async () => {
+    let getUpstreamCalls = 0
+    const proxy = await startProxy({
+      maxRequestBodyBytes: 128,
+      getUpstream: () => {
+        getUpstreamCalls += 1
+        return { hostname: '127.0.0.1', port: '1' }
+      }
+    })
+    try {
+      const res = await postJson(proxy.port, '/v1/chat/completions', {
+        messages: [{ role: 'user', content: 'x'.repeat(512) }]
+      })
+      assert.equal(res.statusCode, 413)
+      assert.match(res.body, /payload_too_large/)
+      assert.equal(getUpstreamCalls, 0)
+    } finally {
+      await proxy.close()
+    }
+  }
+)
+
+test(
+  'proxy aborts chunked request body exceeding maxRequestBodyBytes with 413 without touching upstream',
+  { timeout: 5_000 },
+  async () => {
+    let getUpstreamCalls = 0
+    const proxy = await startProxy({
+      maxRequestBodyBytes: 128,
+      getUpstream: () => {
+        getUpstreamCalls += 1
+        return { hostname: '127.0.0.1', port: '1' }
+      }
+    })
+    try {
+      const res = await new Promise<TestResponse>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port: proxy.port,
+            path: '/v1/chat/completions',
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'transfer-encoding': 'chunked',
+              authorization: `Bearer ${PROXY_TOKEN}`
+            }
+          },
+          (response) => {
+            const chunks: Buffer[] = []
+            response.on('data', (chunk: Buffer) => chunks.push(chunk))
+            response.on('end', () => {
+              req.destroy()
+              resolve({
+                statusCode: response.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString('utf8')
+              })
+            })
+            response.on('error', reject)
+          }
+        )
+        req.on('error', () => {})
+        req.write('{"messages":[{"role":"user","content":"')
+        req.write('a'.repeat(256))
+        req.write('"}]}')
+        req.end()
+      })
+      assert.equal(res.statusCode, 413)
+      assert.match(res.body, /payload_too_large/)
+      assert.equal(getUpstreamCalls, 0)
+    } finally {
+      await proxy.close()
+    }
+  }
+)

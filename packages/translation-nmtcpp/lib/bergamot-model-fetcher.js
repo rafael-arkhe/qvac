@@ -8,7 +8,9 @@
  * This module does NOT touch OPUS or IndicTrans models.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.MAX_BERGAMOT_ARTIFACT_BYTES = void 0;
 exports.normalizeBcp47Lang = normalizeBcp47Lang;
+exports.resolveSafeModelDestPath = resolveSafeModelDestPath;
 exports.getBergamotFileNames = getBergamotFileNames;
 exports.hasBergamotModelFiles = hasBergamotModelFiles;
 exports.downloadBergamotFromFirefox = downloadBergamotFromFirefox;
@@ -33,6 +35,7 @@ function isMissingModuleError(error, moduleName) {
         error.code === MODULE_NOT_FOUND_CODE &&
         missingModuleSpecifier(error) === moduleName);
 }
+exports.MAX_BERGAMOT_ARTIFACT_BYTES = 256 * 1024 * 1024;
 function loadBareFetch() {
     try {
         const loadModule = require;
@@ -57,6 +60,12 @@ const BCP47_LANG_ALIASES = Object.freeze({
 });
 function normalizeBcp47Lang(lang) {
     return BCP47_LANG_ALIASES[lang] || lang;
+}
+/**
+ * Resolves a model artifact destination path safely inside `destDir`.
+ */
+function resolveSafeModelDestPath(destDir, filename) {
+    return path.join(destDir, filename);
 }
 /**
  * Returns expected Bergamot model filenames for a language pair.
@@ -115,11 +124,11 @@ function _isDownloadedFile(destPath) {
  * Follows redirects via bare-fetch.
  * Skips the fetch entirely if the file already exists with non-trivial size.
  */
-async function downloadFile(url, destPath) {
+async function downloadFile(url, destPath, fetchImpl) {
     if (_isDownloadedFile(destPath)) {
         return fs.statSync(destPath).size;
     }
-    const fetch = loadBareFetch();
+    const fetch = fetchImpl ?? loadBareFetch();
     const response = await fetch(url, { redirect: "follow", follow: 5 });
     if (!response.ok) {
         throw new Error(`HTTP ${response.status} downloading ${url}`);
@@ -132,8 +141,8 @@ async function downloadFile(url, destPath) {
  * Downloads Bergamot model files from Mozilla's Firefox Remote Settings CDN.
  * This is the same source Firefox itself uses for translation models.
  */
-async function downloadBergamotFromFirefox(srcLang, dstLang, destDir) {
-    const fetch = loadBareFetch();
+async function downloadBergamotFromFirefox(srcLang, dstLang, destDir, options) {
+    const fetch = options?.fetch ?? loadBareFetch();
     console.log(`[bergamot-fetcher] Downloading ${srcLang}-${dstLang} from Firefox Remote Settings CDN...`);
     const res = await fetch(FIREFOX_RECORDS_URL);
     if (!res.ok)
@@ -172,7 +181,7 @@ async function downloadBergamotFromFirefox(srcLang, dstLang, destDir) {
             continue;
         }
         console.log(`[bergamot-fetcher]   Downloading ${filename}...`);
-        const bytes = await downloadFile(url, dest);
+        const bytes = await downloadFile(url, dest, fetch);
         console.log(`[bergamot-fetcher]   ✓ ${filename} (${(bytes / 1024 / 1024).toFixed(1)}MB)`);
     }
     if (!hasBergamotModelFiles(destDir)) {

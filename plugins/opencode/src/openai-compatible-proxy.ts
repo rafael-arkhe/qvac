@@ -30,6 +30,8 @@ export interface Upstream {
   readonly port: string
 }
 
+export const DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
+
 export interface ProxyOptions {
   // Credential the proxy demands from OpenCode. It is not the managed serve key.
   readonly proxyToken: string
@@ -43,6 +45,7 @@ export interface ProxyOptions {
   // after the proxy is already listening.
   readonly getImageInput: () => ImageInput
   readonly upstreamTimeoutMs: number
+  readonly maxRequestBodyBytes?: number | undefined
   readonly logger: HostLogger
   readonly actionGate?: PluginActionGate | undefined
 }

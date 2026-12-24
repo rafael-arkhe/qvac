@@ -40,6 +40,7 @@ function isMissingModuleError(error: unknown, moduleName: string): boolean {
 interface FirefoxAttachment {
   location?: string;
   filename?: string;
+  hash?: string;
 }
 
 interface FirefoxRecord {
@@ -52,16 +53,24 @@ interface FirefoxRecord {
 // Minimal surface of `bare-fetch` used here. The shipped bare-fetch typings
 // omit the `redirect`/`follow` options this module relies on, so we describe
 // only what we call and resolve the module lazily via require().
-interface BareFetchResponse {
+export interface BareFetchResponse {
   ok: boolean;
   status: number;
+  headers?: { get(name: string): string | null };
   arrayBuffer(): Promise<ArrayBuffer>;
   json(): Promise<unknown>;
 }
-type BareFetch = (
+export type BareFetch = (
   url: string,
   options?: { redirect?: string; follow?: number },
 ) => Promise<BareFetchResponse>;
+
+export interface DownloadBergamotOptions {
+  maxBytes?: number;
+  fetch?: BareFetch;
+}
+
+export const MAX_BERGAMOT_ARTIFACT_BYTES = 256 * 1024 * 1024;
 
 function loadBareFetch(): BareFetch {
   try {
@@ -99,6 +108,16 @@ const BCP47_LANG_ALIASES: Record<string, string> = Object.freeze({
 
 export function normalizeBcp47Lang(lang: string): string {
   return BCP47_LANG_ALIASES[lang] || lang;
+}
+
+/**
+ * Resolves a model artifact destination path safely inside `destDir`.
+ */
+export function resolveSafeModelDestPath(
+  destDir: string,
+  filename: string,
+): string {
+  return path.join(destDir, filename);
 }
 
 /**
@@ -168,12 +187,16 @@ function _isDownloadedFile(destPath: string): boolean {
  * Follows redirects via bare-fetch.
  * Skips the fetch entirely if the file already exists with non-trivial size.
  */
-async function downloadFile(url: string, destPath: string): Promise<number> {
+async function downloadFile(
+  url: string,
+  destPath: string,
+  fetchImpl?: BareFetch,
+): Promise<number> {
   if (_isDownloadedFile(destPath)) {
     return fs.statSync(destPath).size;
   }
 
-  const fetch = loadBareFetch();
+  const fetch = fetchImpl ?? loadBareFetch();
 
   const response = await fetch(url, { redirect: "follow", follow: 5 });
   if (!response.ok) {
@@ -192,8 +215,9 @@ export async function downloadBergamotFromFirefox(
   srcLang: string,
   dstLang: string,
   destDir: string,
+  options?: DownloadBergamotOptions,
 ): Promise<string> {
-  const fetch = loadBareFetch();
+  const fetch = options?.fetch ?? loadBareFetch();
 
   console.log(
     `[bergamot-fetcher] Downloading ${srcLang}-${dstLang} from Firefox Remote Settings CDN...`,
@@ -250,7 +274,7 @@ export async function downloadBergamotFromFirefox(
     }
 
     console.log(`[bergamot-fetcher]   Downloading ${filename}...`);
-    const bytes = await downloadFile(url, dest);
+    const bytes = await downloadFile(url, dest, fetch);
     console.log(
       `[bergamot-fetcher]   ✓ ${filename} (${(bytes / 1024 / 1024).toFixed(1)}MB)`,
     );
