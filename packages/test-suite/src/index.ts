@@ -29,6 +29,8 @@ export type {
   AblationVerdict,
   AblationManifest
 } from './schemas/ablation-manifest.js'
+export { runAblation, defaultAblatableRunner } from './cli/commands/ablation-run.js'
+export type { AblationRunOptions, AblationCliOptions } from './cli/commands/ablation-run.js'
 export { mqttConnectionSchema } from './schemas/mqtt-config.js'
 export { testDefinitionSchema, stepSchema } from './types/test-definition.js'
 export { qvacTestConfigSchema } from './types/config.js'
