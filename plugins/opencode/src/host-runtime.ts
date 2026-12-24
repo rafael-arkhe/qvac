@@ -1,8 +1,7 @@
 import {
-  PluginActionGateDeniedError,
-  createPluginActionGate,
-  hashActionPayload,
-  type PluginActionGate
+  ActionGateDeniedError,
+  executeWithActionGate,
+  type ActionGateProtocol
 } from '@qvac/ai-sdk-provider/action-gate'
 
 import {
@@ -14,6 +13,8 @@ import { formatUnknownError, type HostLogger } from './host-logger.js'
 import type { ManagedServeHostConfig } from './managed-serve-config.js'
 import { generateProxyToken, type HostListening } from './managed-serve-handshake.js'
 import {
+  DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+  createOpenCodeActionGate,
   isLoopbackUpstream,
   originOf,
   startOpenAICompatibleProxy,
@@ -52,7 +53,7 @@ export interface HostRuntimeDeps {
   readonly startManagedServe: (
     config: ManagedServeHostConfig
   ) => Promise<PossiblyIncompatibleHandle>
-  readonly actionGate?: PluginActionGate | undefined
+  readonly actionGate?: ActionGateProtocol | undefined
 }
 
 export interface RunningManagedServeHost {
@@ -146,7 +147,13 @@ export async function startManagedServeHost(
   deps: HostRuntimeDeps
 ): Promise<RunningManagedServeHost> {
   const { config, logger } = deps
-  const actionGate = deps.actionGate ?? createPluginActionGate({ plugin: 'opencode' })
+  const actionGate =
+    deps.actionGate ??
+    createOpenCodeActionGate({
+      ...DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+      maxAgencyLevel:
+        config.maxAgencyLevel ?? DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY.maxAgencyLevel
+    })
   const t0 = Date.now()
   const proxyToken = generateProxyToken()
   const live: { managed: ManagedServeHandle | undefined } = { managed: undefined }
@@ -194,18 +201,21 @@ export async function startManagedServeHost(
   logger.log('first run downloads the model - this can take a while.')
 
   async function startCompatible(attempt: ManagedServeHostConfig): Promise<ManagedServeHandle> {
-    const { result: managed } = await actionGate.execute(
+    const { result: managed } = await executeWithActionGate(
+      actionGate,
       {
-        plugin: 'opencode',
-        action: 'host.startManagedServe',
-        target: attempt.modelId,
-        inputHash: hashActionPayload({
+        action: attempt.tools
+          ? 'opencode.host.startManagedServe.tools'
+          : 'opencode.host.startManagedServe',
+        origin: 'plugin:opencode',
+        actorId: 'opencode-host-runtime',
+        metadata: {
           modelId: attempt.modelId,
           ctxSize: attempt.ctxSize,
           reasoningBudget: attempt.reasoningBudget,
           tools: attempt.tools,
           projectionModel: attempt.projectionModel ?? null
-        })
+        }
       },
       () => deps.startManagedServe(attempt)
     )
@@ -233,7 +243,7 @@ export async function startManagedServeHost(
       if (
         err instanceof IncompatibleProviderError ||
         err instanceof UntrustedUpstreamError ||
-        err instanceof PluginActionGateDeniedError
+        err instanceof ActionGateDeniedError
       ) {
         throw err
       }
