@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
@@ -43,6 +43,7 @@ export interface ResolvedOptions {
   readonly tools: boolean
   readonly readyTimeoutMs: number
   readonly timeoutSeconds: number
+  readonly maxAgencyLevel: number
 }
 
 export type RawOptions = Partial<Record<keyof ResolvedOptions | 'apiKey', unknown>>
@@ -125,9 +126,410 @@ export interface QvacApiKeyRef {
   readonly id: 'value'
 }
 
+export type ActionGateReason =
+  | 'ALLOWED'
+  | 'AGENCY_THRESHOLD_EXCEEDED'
+  | 'INVALID_CONTEXT'
+  | 'INVALID_POLICY'
+  | 'UNKNOWN_ACTION'
+  | 'GATE_ERROR'
+
+export interface ActionContext {
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly agencyLevel?: number | undefined
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined
+}
+
+export interface AgencyThresholdPolicy {
+  readonly policyId: string
+  readonly maxAgencyLevel: number
+  readonly operationLevels: Readonly<Record<string, number>>
+  readonly defaultUnknownActionLevel?: number | undefined
+  readonly requireValidContext?: boolean | undefined
+}
+
+export interface ActionReceipt {
+  readonly version: '1'
+  readonly receiptId: string
+  readonly issuedAt: string
+  readonly policyId: string
+  readonly decision: 'allow' | 'deny'
+  readonly reason: ActionGateReason
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly agencyLevel: number
+  readonly maxAgencyLevel: number
+  readonly contextDigest: string
+  readonly receiptHash: string
+}
+
+export interface GateDecision {
+  readonly allowed: boolean
+  readonly reason: ActionGateReason
+  readonly receipt: ActionReceipt
+}
+
+export interface ActionGateProtocol {
+  readonly policy: AgencyThresholdPolicy
+  evaluate(context: ActionContext): GateDecision
+  verifyReceipt(receipt: ActionReceipt): boolean
+}
+
+export interface OpenClawRuntimeAuthGateOptions {
+  readonly actionContext?: Partial<ActionContext> | undefined
+  readonly actionGate?: ActionGateProtocol | undefined
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+}
+
 export interface QvacPreparedRuntimeAuth {
   readonly apiKey: string
   readonly baseUrl: string
+  readonly actionReceipt: ActionReceipt
+}
+
+export const DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = Object.freeze({
+  policyId: 'qvac.openclaw.action-gate.v1',
+  maxAgencyLevel: 2,
+  operationLevels: Object.freeze({
+    'openclaw.prepareRuntimeAuth': 1,
+    'openclaw.prepareRuntimeAuth.tools': 2,
+    'openclaw.ensureQvacServe': 1,
+    'openclaw.ensureQvacServe.tools': 2
+  }),
+  defaultUnknownActionLevel: 4,
+  requireValidContext: true
+})
+
+const OPENCLAW_VALID_REASONS: ReadonlySet<string> = new Set<ActionGateReason>([
+  'ALLOWED',
+  'AGENCY_THRESHOLD_EXCEEDED',
+  'INVALID_CONTEXT',
+  'INVALID_POLICY',
+  'UNKNOWN_ACTION',
+  'GATE_ERROR'
+])
+const OPENCLAW_HEX_64 = /^[0-9a-f]{64}$/
+let openClawReceiptCounter = 0
+
+function normalizeCanonical(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((item) => normalizeCanonical(item))
+  const record = value as Record<string, unknown>
+  const sorted: Record<string, unknown> = {}
+  for (const key of Object.keys(record).sort()) {
+    const entry = record[key]
+    if (entry !== undefined) sorted[key] = normalizeCanonical(entry)
+  }
+  return sorted
+}
+
+function sha256Hex(payload: string): string {
+  return createHash('sha256').update(payload, 'utf8').digest('hex')
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isValidLevel(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function computeOpenClawReceiptHash(receipt: Omit<ActionReceipt, 'receiptHash'>): string {
+  return sha256Hex(
+    JSON.stringify(
+      normalizeCanonical({
+        version: receipt.version,
+        receiptId: receipt.receiptId,
+        issuedAt: receipt.issuedAt,
+        policyId: receipt.policyId,
+        decision: receipt.decision,
+        reason: receipt.reason,
+        action: receipt.action,
+        origin: receipt.origin,
+        actorId: receipt.actorId,
+        sessionId: receipt.sessionId,
+        requestId: receipt.requestId,
+        agencyLevel: receipt.agencyLevel,
+        maxAgencyLevel: receipt.maxAgencyLevel,
+        contextDigest: receipt.contextDigest
+      })
+    )
+  )
+}
+
+function createOpenClawReceipt(params: {
+  readonly policyId: string
+  readonly decision: 'allow' | 'deny'
+  readonly reason: ActionGateReason
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly agencyLevel: number
+  readonly maxAgencyLevel: number
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined
+}): ActionReceipt {
+  const safeAgencyLevel = isValidLevel(params.agencyLevel) ? params.agencyLevel : 4
+  const safeMaxAgencyLevel = isValidLevel(params.maxAgencyLevel) ? params.maxAgencyLevel : 0
+  const safePolicyId = isNonEmptyString(params.policyId) ? params.policyId : 'invalid-policy'
+  const safeAction = isNonEmptyString(params.action) ? params.action : 'invalid-action'
+  const safeOrigin = isNonEmptyString(params.origin) ? params.origin : 'invalid-origin'
+  const safeActorId = isNonEmptyString(params.actorId) ? params.actorId : 'invalid-actor'
+
+  const contextDigest = sha256Hex(
+    JSON.stringify(
+      normalizeCanonical({
+        action: safeAction,
+        origin: safeOrigin,
+        actorId: safeActorId,
+        sessionId: params.sessionId,
+        requestId: params.requestId,
+        agencyLevel: safeAgencyLevel,
+        metadata: params.metadata
+      })
+    )
+  )
+  openClawReceiptCounter += 1
+  const base: Omit<ActionReceipt, 'receiptHash'> = {
+    version: '1',
+    receiptId: `rcpt_${Date.now().toString(36)}_${openClawReceiptCounter.toString(36)}_${contextDigest.slice(0, 12)}`,
+    issuedAt: new Date().toISOString(),
+    policyId: safePolicyId,
+    decision: params.decision,
+    reason: params.reason,
+    action: safeAction,
+    origin: safeOrigin,
+    actorId: safeActorId,
+    ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+    ...(params.requestId !== undefined ? { requestId: params.requestId } : {}),
+    agencyLevel: safeAgencyLevel,
+    maxAgencyLevel: safeMaxAgencyLevel,
+    contextDigest
+  }
+  return Object.freeze({ ...base, receiptHash: computeOpenClawReceiptHash(base) })
+}
+
+export function verifyOpenClawActionReceipt(receipt: unknown): receipt is ActionReceipt {
+  if (receipt === null || typeof receipt !== 'object') return false
+  const candidate = receipt as Partial<ActionReceipt>
+  if (candidate.version !== '1') return false
+  if (!isNonEmptyString(candidate.receiptId)) return false
+  if (!isNonEmptyString(candidate.issuedAt) || Number.isNaN(Date.parse(candidate.issuedAt))) {
+    return false
+  }
+  if (!isNonEmptyString(candidate.policyId)) return false
+  if (candidate.decision !== 'allow' && candidate.decision !== 'deny') return false
+  if (typeof candidate.reason !== 'string' || !OPENCLAW_VALID_REASONS.has(candidate.reason)) {
+    return false
+  }
+  if (!isNonEmptyString(candidate.action)) return false
+  if (!isNonEmptyString(candidate.origin)) return false
+  if (!isNonEmptyString(candidate.actorId)) return false
+  if (!isValidLevel(candidate.agencyLevel)) return false
+  if (!isValidLevel(candidate.maxAgencyLevel)) return false
+  if (
+    typeof candidate.contextDigest !== 'string' ||
+    !OPENCLAW_HEX_64.test(candidate.contextDigest)
+  ) {
+    return false
+  }
+  if (typeof candidate.receiptHash !== 'string' || !OPENCLAW_HEX_64.test(candidate.receiptHash)) {
+    return false
+  }
+  if (candidate.decision === 'allow') {
+    if (candidate.reason !== 'ALLOWED' || candidate.agencyLevel > candidate.maxAgencyLevel) {
+      return false
+    }
+  } else if (candidate.reason === 'ALLOWED') {
+    return false
+  }
+
+  const expected = computeOpenClawReceiptHash({
+    version: candidate.version,
+    receiptId: candidate.receiptId,
+    issuedAt: candidate.issuedAt,
+    policyId: candidate.policyId,
+    decision: candidate.decision,
+    reason: candidate.reason,
+    action: candidate.action,
+    origin: candidate.origin,
+    actorId: candidate.actorId,
+    ...(candidate.sessionId !== undefined ? { sessionId: candidate.sessionId } : {}),
+    ...(candidate.requestId !== undefined ? { requestId: candidate.requestId } : {}),
+    agencyLevel: candidate.agencyLevel,
+    maxAgencyLevel: candidate.maxAgencyLevel,
+    contextDigest: candidate.contextDigest
+  })
+  return timingSafeEqual(Buffer.from(candidate.receiptHash, 'utf8'), Buffer.from(expected, 'utf8'))
+}
+
+export class OpenClawActionGateError extends Error {
+  readonly code = 'ACTION_GATE_DENIED'
+  readonly decision: GateDecision
+  readonly receipt: ActionReceipt
+
+  constructor(decision: GateDecision, message?: string) {
+    super(
+      message ??
+        `OpenClaw action "${decision.receipt.action}" denied by ActionGate (${decision.reason}): ` +
+          `agencyLevel=${decision.receipt.agencyLevel} maxAgencyLevel=${decision.receipt.maxAgencyLevel} ` +
+          `receipt=${decision.receipt.receiptId}`
+    )
+    this.name = 'OpenClawActionGateError'
+    this.decision = decision
+    this.receipt = decision.receipt
+  }
+}
+
+export function createOpenClawActionGate(
+  policy: AgencyThresholdPolicy = DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY
+): ActionGateProtocol {
+  const validPolicy =
+    policy !== null &&
+    typeof policy === 'object' &&
+    isNonEmptyString(policy.policyId) &&
+    isValidLevel(policy.maxAgencyLevel) &&
+    policy.operationLevels !== null &&
+    typeof policy.operationLevels === 'object'
+
+  const frozenPolicy: AgencyThresholdPolicy = validPolicy
+    ? Object.freeze({ ...policy, operationLevels: Object.freeze({ ...policy.operationLevels }) })
+    : policy
+
+  function evaluate(context: ActionContext): GateDecision {
+    try {
+      if (!validPolicy) {
+        const receipt = createOpenClawReceipt({
+          policyId: 'invalid-policy',
+          decision: 'deny',
+          reason: 'INVALID_POLICY',
+          action: isNonEmptyString(context?.action) ? context.action : 'unknown',
+          origin: isNonEmptyString(context?.origin) ? context.origin : 'plugin:openclaw',
+          actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'unknown',
+          agencyLevel: 4,
+          maxAgencyLevel: 0
+        })
+        return Object.freeze({ allowed: false, reason: 'INVALID_POLICY', receipt })
+      }
+      if (
+        context === null ||
+        typeof context !== 'object' ||
+        !isNonEmptyString(context.action) ||
+        !isNonEmptyString(context.origin) ||
+        !isNonEmptyString(context.actorId) ||
+        (context.agencyLevel !== undefined && !isValidLevel(context.agencyLevel))
+      ) {
+        const receipt = createOpenClawReceipt({
+          policyId: frozenPolicy.policyId,
+          decision: 'deny',
+          reason: 'INVALID_CONTEXT',
+          action: isNonEmptyString(context?.action) ? context.action : 'invalid-action',
+          origin: isNonEmptyString(context?.origin) ? context.origin : 'invalid-origin',
+          actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'invalid-actor',
+          sessionId: context?.sessionId,
+          requestId: context?.requestId,
+          agencyLevel: isValidLevel(context?.agencyLevel) ? context.agencyLevel : 4,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context?.metadata
+        })
+        return Object.freeze({ allowed: false, reason: 'INVALID_CONTEXT', receipt })
+      }
+
+      const mapped = Object.prototype.hasOwnProperty.call(
+        frozenPolicy.operationLevels,
+        context.action
+      )
+        ? frozenPolicy.operationLevels[context.action]
+        : undefined
+      const fallback = isValidLevel(frozenPolicy.defaultUnknownActionLevel)
+        ? frozenPolicy.defaultUnknownActionLevel
+        : 4
+
+      if (
+        mapped === undefined &&
+        context.agencyLevel === undefined &&
+        fallback > frozenPolicy.maxAgencyLevel
+      ) {
+        const receipt = createOpenClawReceipt({
+          policyId: frozenPolicy.policyId,
+          decision: 'deny',
+          reason: 'UNKNOWN_ACTION',
+          action: context.action,
+          origin: context.origin,
+          actorId: context.actorId,
+          sessionId: context.sessionId,
+          requestId: context.requestId,
+          agencyLevel: fallback,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context.metadata
+        })
+        return Object.freeze({ allowed: false, reason: 'UNKNOWN_ACTION', receipt })
+      }
+
+      const baseline = mapped ?? fallback
+      const effectiveLevel =
+        context.agencyLevel !== undefined ? Math.max(baseline, context.agencyLevel) : baseline
+
+      if (!isValidLevel(effectiveLevel) || effectiveLevel > frozenPolicy.maxAgencyLevel) {
+        const receipt = createOpenClawReceipt({
+          policyId: frozenPolicy.policyId,
+          decision: 'deny',
+          reason: 'AGENCY_THRESHOLD_EXCEEDED',
+          action: context.action,
+          origin: context.origin,
+          actorId: context.actorId,
+          sessionId: context.sessionId,
+          requestId: context.requestId,
+          agencyLevel: isValidLevel(effectiveLevel) ? effectiveLevel : 4,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context.metadata
+        })
+        return Object.freeze({ allowed: false, reason: 'AGENCY_THRESHOLD_EXCEEDED', receipt })
+      }
+
+      const receipt = createOpenClawReceipt({
+        policyId: frozenPolicy.policyId,
+        decision: 'allow',
+        reason: 'ALLOWED',
+        action: context.action,
+        origin: context.origin,
+        actorId: context.actorId,
+        sessionId: context.sessionId,
+        requestId: context.requestId,
+        agencyLevel: effectiveLevel,
+        maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+        metadata: context.metadata
+      })
+      return Object.freeze({ allowed: true, reason: 'ALLOWED', receipt })
+    } catch {
+      const receipt = createOpenClawReceipt({
+        policyId: validPolicy ? frozenPolicy.policyId : 'invalid-policy',
+        decision: 'deny',
+        reason: 'GATE_ERROR',
+        action: isNonEmptyString(context?.action) ? context.action : 'error',
+        origin: isNonEmptyString(context?.origin) ? context.origin : 'plugin:openclaw',
+        actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'error',
+        agencyLevel: 4,
+        maxAgencyLevel: validPolicy ? frozenPolicy.maxAgencyLevel : 0
+      })
+      return Object.freeze({ allowed: false, reason: 'GATE_ERROR', receipt })
+    }
+  }
+
+  return Object.freeze({
+    policy: frozenPolicy,
+    evaluate,
+    verifyReceipt: verifyOpenClawActionReceipt
+  })
 }
 
 export interface QvacProviderRegistration {
@@ -226,7 +628,8 @@ export const DEFAULT_OPTIONS: ResolvedOptions = {
   reasoningBudget: -1,
   tools: true,
   readyTimeoutMs: 180_000,
-  timeoutSeconds: 300
+  timeoutSeconds: 300,
+  maxAgencyLevel: 2
 }
 
 const ZERO_COST: OpenClawCost = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
@@ -451,7 +854,11 @@ function resolveOptionsWithApiKey(raw: RawOptions): {
       timeoutSeconds:
         raw.timeoutSeconds === undefined
           ? DEFAULT_OPTIONS.timeoutSeconds
-          : coerceNumber('timeoutSeconds', raw.timeoutSeconds)
+          : coerceNumber('timeoutSeconds', raw.timeoutSeconds),
+      maxAgencyLevel:
+        raw.maxAgencyLevel === undefined
+          ? DEFAULT_OPTIONS.maxAgencyLevel
+          : coerceNumber('maxAgencyLevel', raw.maxAgencyLevel)
     }
   }
 }
@@ -513,10 +920,93 @@ function assertNoLegacyLocalService(config: OpenClawConfigLike | undefined): voi
 
 export async function prepareQvacRuntimeAuth(
   config: OpenClawConfigLike | undefined,
-  rawOptions: RawOptions
+  rawOptions: RawOptions,
+  gateOptions?: OpenClawRuntimeAuthGateOptions
 ): Promise<QvacPreparedRuntimeAuth> {
   assertNoLegacyLocalService(config)
   const options = prepareOptions(rawOptions)
+
+  const gate =
+    gateOptions?.actionGate ??
+    createOpenClawActionGate({
+      ...DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY,
+      maxAgencyLevel: options.maxAgencyLevel
+    })
+
+  const override = gateOptions?.actionContext
+  const hasAction =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'action')
+  const hasOrigin =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'origin')
+  const hasActorId =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'actorId')
+  const hasAgencyLevel =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'agencyLevel')
+
+  const defaultAction = options.tools
+    ? 'openclaw.prepareRuntimeAuth.tools'
+    : 'openclaw.prepareRuntimeAuth'
+  const context: ActionContext = {
+    action: (hasAction ? override.action : defaultAction) as string,
+    origin: (hasOrigin ? override.origin : 'plugin:openclaw') as string,
+    actorId: (hasActorId ? override.actorId : 'openclaw-plugin') as string,
+    ...(hasAgencyLevel ? { agencyLevel: override.agencyLevel } : {}),
+    ...(override?.sessionId !== undefined ? { sessionId: override.sessionId } : {}),
+    ...(override?.requestId !== undefined ? { requestId: override.requestId } : {}),
+    metadata: {
+      model: options.model,
+      tools: options.tools,
+      ...(override?.metadata ?? {})
+    }
+  }
+
+  let decision: GateDecision
+  try {
+    const evaluated = gate.evaluate(context)
+    const valid =
+      evaluated !== null &&
+      typeof evaluated === 'object' &&
+      verifyOpenClawActionReceipt(evaluated.receipt) &&
+      gate.verifyReceipt(evaluated.receipt) &&
+      evaluated.allowed === (evaluated.receipt.decision === 'allow')
+    decision = valid
+      ? evaluated
+      : Object.freeze({
+          allowed: false,
+          reason: 'GATE_ERROR' as const,
+          receipt: createOpenClawReceipt({
+            policyId: DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY.policyId,
+            decision: 'deny',
+            reason: 'GATE_ERROR',
+            action: isNonEmptyString(context.action) ? context.action : defaultAction,
+            origin: isNonEmptyString(context.origin) ? context.origin : 'plugin:openclaw',
+            actorId: isNonEmptyString(context.actorId) ? context.actorId : 'openclaw-plugin',
+            agencyLevel: 4,
+            maxAgencyLevel: isValidLevel(options.maxAgencyLevel) ? options.maxAgencyLevel : 0
+          })
+        })
+  } catch {
+    decision = Object.freeze({
+      allowed: false,
+      reason: 'GATE_ERROR' as const,
+      receipt: createOpenClawReceipt({
+        policyId: DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY.policyId,
+        decision: 'deny',
+        reason: 'GATE_ERROR',
+        action: isNonEmptyString(context.action) ? context.action : defaultAction,
+        origin: isNonEmptyString(context.origin) ? context.origin : 'plugin:openclaw',
+        actorId: isNonEmptyString(context.actorId) ? context.actorId : 'openclaw-plugin',
+        agencyLevel: 4,
+        maxAgencyLevel: isValidLevel(options.maxAgencyLevel) ? options.maxAgencyLevel : 0
+      })
+    })
+  }
+
+  gateOptions?.onActionReceipt?.(decision.receipt)
+  if (!decision.allowed) {
+    throw new OpenClawActionGateError(decision)
+  }
+
   const apiKey = loadApiKey(options.apiKeyFile)
   const serve = await ensureQvacServe({
     qvacCommand: options.qvacCommand,
@@ -530,7 +1020,7 @@ export async function prepareQvacRuntimeAuth(
     tools: options.tools,
     readyTimeoutMs: options.readyTimeoutMs
   })
-  return { apiKey, baseUrl: serve.baseUrl }
+  return { apiKey, baseUrl: serve.baseUrl, actionReceipt: decision.receipt }
 }
 
 export function createQvacSetupResult(

@@ -113,7 +113,15 @@ export {
 // Engine lifecycle and explicit plugin assembly. No plugins are registered by
 // default: an app assembles the engines it needs via `plugins([...])` or the
 // `registerPlugin`/`registerPlugins` primitives, then calls the operations.
-export { close } from '@/dispatch'
+export {
+  close,
+  getActionGate,
+  setActionGate,
+  resetActionGate,
+  getLastActionReceipt,
+  getActionReceipts,
+  clearActionReceipts
+} from '@/dispatch'
 export {
   plugins,
   registerPlugin,

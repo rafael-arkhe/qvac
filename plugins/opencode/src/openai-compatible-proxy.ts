@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
 import {
   createServer,
   request as httpRequest,
@@ -17,6 +17,383 @@ import {
   type SplitResult,
   type ThinkSplitter
 } from './shim.js'
+
+export type ActionGateReason =
+  | 'ALLOWED'
+  | 'AGENCY_THRESHOLD_EXCEEDED'
+  | 'INVALID_CONTEXT'
+  | 'INVALID_POLICY'
+  | 'UNKNOWN_ACTION'
+  | 'GATE_ERROR'
+
+export interface ActionContext {
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly agencyLevel?: number | undefined
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined
+}
+
+export interface AgencyThresholdPolicy {
+  readonly policyId: string
+  readonly maxAgencyLevel: number
+  readonly operationLevels: Readonly<Record<string, number>>
+  readonly defaultUnknownActionLevel?: number | undefined
+  readonly requireValidContext?: boolean | undefined
+}
+
+export interface ActionReceipt {
+  readonly version: '1'
+  readonly receiptId: string
+  readonly issuedAt: string
+  readonly policyId: string
+  readonly decision: 'allow' | 'deny'
+  readonly reason: ActionGateReason
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly agencyLevel: number
+  readonly maxAgencyLevel: number
+  readonly contextDigest: string
+  readonly receiptHash: string
+}
+
+export interface GateDecision {
+  readonly allowed: boolean
+  readonly reason: ActionGateReason
+  readonly receipt: ActionReceipt
+}
+
+export interface ActionGateProtocol {
+  readonly policy: AgencyThresholdPolicy
+  evaluate(context: ActionContext): GateDecision
+  verifyReceipt(receipt: ActionReceipt): boolean
+}
+
+export const DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = Object.freeze({
+  policyId: 'qvac.opencode.action-gate.v1',
+  maxAgencyLevel: 2,
+  operationLevels: Object.freeze({
+    'opencode.observe': 0,
+    'opencode.chat.completions': 1,
+    'opencode.request': 1,
+    'opencode.chat.tools': 2,
+    'opencode.mutate': 3
+  }),
+  defaultUnknownActionLevel: 4,
+  requireValidContext: true
+})
+
+const OPENCODE_VALID_REASONS: ReadonlySet<string> = new Set<ActionGateReason>([
+  'ALLOWED',
+  'AGENCY_THRESHOLD_EXCEEDED',
+  'INVALID_CONTEXT',
+  'INVALID_POLICY',
+  'UNKNOWN_ACTION',
+  'GATE_ERROR'
+])
+const OPENCODE_HEX_64 = /^[0-9a-f]{64}$/
+let openCodeReceiptCounter = 0
+
+function normalizeCanonical(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((item) => normalizeCanonical(item))
+  const record = value as Record<string, unknown>
+  const sorted: Record<string, unknown> = {}
+  for (const key of Object.keys(record).sort()) {
+    const entry = record[key]
+    if (entry !== undefined) sorted[key] = normalizeCanonical(entry)
+  }
+  return sorted
+}
+
+function sha256Hex(payload: string): string {
+  return createHash('sha256').update(payload, 'utf8').digest('hex')
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isValidLevel(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function computeOpenCodeReceiptHash(receipt: Omit<ActionReceipt, 'receiptHash'>): string {
+  return sha256Hex(
+    JSON.stringify(
+      normalizeCanonical({
+        version: receipt.version,
+        receiptId: receipt.receiptId,
+        issuedAt: receipt.issuedAt,
+        policyId: receipt.policyId,
+        decision: receipt.decision,
+        reason: receipt.reason,
+        action: receipt.action,
+        origin: receipt.origin,
+        actorId: receipt.actorId,
+        sessionId: receipt.sessionId,
+        requestId: receipt.requestId,
+        agencyLevel: receipt.agencyLevel,
+        maxAgencyLevel: receipt.maxAgencyLevel,
+        contextDigest: receipt.contextDigest
+      })
+    )
+  )
+}
+
+function createOpenCodeReceipt(params: {
+  readonly policyId: string
+  readonly decision: 'allow' | 'deny'
+  readonly reason: ActionGateReason
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly agencyLevel: number
+  readonly maxAgencyLevel: number
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined
+}): ActionReceipt {
+  const safeAgencyLevel = isValidLevel(params.agencyLevel) ? params.agencyLevel : 4
+  const safeMaxAgencyLevel = isValidLevel(params.maxAgencyLevel) ? params.maxAgencyLevel : 0
+  const safePolicyId = isNonEmptyString(params.policyId) ? params.policyId : 'invalid-policy'
+  const safeAction = isNonEmptyString(params.action) ? params.action : 'invalid-action'
+  const safeOrigin = isNonEmptyString(params.origin) ? params.origin : 'invalid-origin'
+  const safeActorId = isNonEmptyString(params.actorId) ? params.actorId : 'invalid-actor'
+
+  const contextDigest = sha256Hex(
+    JSON.stringify(
+      normalizeCanonical({
+        action: safeAction,
+        origin: safeOrigin,
+        actorId: safeActorId,
+        sessionId: params.sessionId,
+        requestId: params.requestId,
+        agencyLevel: safeAgencyLevel,
+        metadata: params.metadata
+      })
+    )
+  )
+  openCodeReceiptCounter += 1
+  const base: Omit<ActionReceipt, 'receiptHash'> = {
+    version: '1',
+    receiptId: `rcpt_${Date.now().toString(36)}_${openCodeReceiptCounter.toString(36)}_${contextDigest.slice(0, 12)}`,
+    issuedAt: new Date().toISOString(),
+    policyId: safePolicyId,
+    decision: params.decision,
+    reason: params.reason,
+    action: safeAction,
+    origin: safeOrigin,
+    actorId: safeActorId,
+    ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+    ...(params.requestId !== undefined ? { requestId: params.requestId } : {}),
+    agencyLevel: safeAgencyLevel,
+    maxAgencyLevel: safeMaxAgencyLevel,
+    contextDigest
+  }
+  return Object.freeze({ ...base, receiptHash: computeOpenCodeReceiptHash(base) })
+}
+
+export function verifyOpenCodeActionReceipt(receipt: unknown): receipt is ActionReceipt {
+  if (receipt === null || typeof receipt !== 'object') return false
+  const candidate = receipt as Partial<ActionReceipt>
+  if (candidate.version !== '1') return false
+  if (!isNonEmptyString(candidate.receiptId)) return false
+  if (!isNonEmptyString(candidate.issuedAt) || Number.isNaN(Date.parse(candidate.issuedAt))) {
+    return false
+  }
+  if (!isNonEmptyString(candidate.policyId)) return false
+  if (candidate.decision !== 'allow' && candidate.decision !== 'deny') return false
+  if (typeof candidate.reason !== 'string' || !OPENCODE_VALID_REASONS.has(candidate.reason)) {
+    return false
+  }
+  if (!isNonEmptyString(candidate.action)) return false
+  if (!isNonEmptyString(candidate.origin)) return false
+  if (!isNonEmptyString(candidate.actorId)) return false
+  if (!isValidLevel(candidate.agencyLevel)) return false
+  if (!isValidLevel(candidate.maxAgencyLevel)) return false
+  if (
+    typeof candidate.contextDigest !== 'string' ||
+    !OPENCODE_HEX_64.test(candidate.contextDigest)
+  ) {
+    return false
+  }
+  if (typeof candidate.receiptHash !== 'string' || !OPENCODE_HEX_64.test(candidate.receiptHash)) {
+    return false
+  }
+  if (candidate.decision === 'allow') {
+    if (candidate.reason !== 'ALLOWED' || candidate.agencyLevel > candidate.maxAgencyLevel) {
+      return false
+    }
+  } else if (candidate.reason === 'ALLOWED') {
+    return false
+  }
+
+  const expected = computeOpenCodeReceiptHash({
+    version: candidate.version,
+    receiptId: candidate.receiptId,
+    issuedAt: candidate.issuedAt,
+    policyId: candidate.policyId,
+    decision: candidate.decision,
+    reason: candidate.reason,
+    action: candidate.action,
+    origin: candidate.origin,
+    actorId: candidate.actorId,
+    ...(candidate.sessionId !== undefined ? { sessionId: candidate.sessionId } : {}),
+    ...(candidate.requestId !== undefined ? { requestId: candidate.requestId } : {}),
+    agencyLevel: candidate.agencyLevel,
+    maxAgencyLevel: candidate.maxAgencyLevel,
+    contextDigest: candidate.contextDigest
+  })
+  return timingSafeEqual(Buffer.from(candidate.receiptHash, 'utf8'), Buffer.from(expected, 'utf8'))
+}
+
+export function createOpenCodeActionGate(
+  policy: AgencyThresholdPolicy = DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY
+): ActionGateProtocol {
+  const validPolicy =
+    policy !== null &&
+    typeof policy === 'object' &&
+    isNonEmptyString(policy.policyId) &&
+    isValidLevel(policy.maxAgencyLevel) &&
+    policy.operationLevels !== null &&
+    typeof policy.operationLevels === 'object'
+
+  const frozenPolicy: AgencyThresholdPolicy = validPolicy
+    ? Object.freeze({ ...policy, operationLevels: Object.freeze({ ...policy.operationLevels }) })
+    : policy
+
+  function evaluate(context: ActionContext): GateDecision {
+    try {
+      if (!validPolicy) {
+        const receipt = createOpenCodeReceipt({
+          policyId: 'invalid-policy',
+          decision: 'deny',
+          reason: 'INVALID_POLICY',
+          action: isNonEmptyString(context?.action) ? context.action : 'unknown',
+          origin: isNonEmptyString(context?.origin) ? context.origin : 'plugin:opencode',
+          actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'unknown',
+          agencyLevel: 4,
+          maxAgencyLevel: 0
+        })
+        return Object.freeze({ allowed: false, reason: 'INVALID_POLICY', receipt })
+      }
+      if (
+        context === null ||
+        typeof context !== 'object' ||
+        !isNonEmptyString(context.action) ||
+        !isNonEmptyString(context.origin) ||
+        !isNonEmptyString(context.actorId) ||
+        (context.agencyLevel !== undefined && !isValidLevel(context.agencyLevel))
+      ) {
+        const receipt = createOpenCodeReceipt({
+          policyId: frozenPolicy.policyId,
+          decision: 'deny',
+          reason: 'INVALID_CONTEXT',
+          action: isNonEmptyString(context?.action) ? context.action : 'invalid-action',
+          origin: isNonEmptyString(context?.origin) ? context.origin : 'invalid-origin',
+          actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'invalid-actor',
+          sessionId: context?.sessionId,
+          requestId: context?.requestId,
+          agencyLevel: isValidLevel(context?.agencyLevel) ? context.agencyLevel : 4,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context?.metadata
+        })
+        return Object.freeze({ allowed: false, reason: 'INVALID_CONTEXT', receipt })
+      }
+
+      const mapped = Object.prototype.hasOwnProperty.call(
+        frozenPolicy.operationLevels,
+        context.action
+      )
+        ? frozenPolicy.operationLevels[context.action]
+        : undefined
+      const fallback = isValidLevel(frozenPolicy.defaultUnknownActionLevel)
+        ? frozenPolicy.defaultUnknownActionLevel
+        : 4
+
+      if (
+        mapped === undefined &&
+        context.agencyLevel === undefined &&
+        fallback > frozenPolicy.maxAgencyLevel
+      ) {
+        const receipt = createOpenCodeReceipt({
+          policyId: frozenPolicy.policyId,
+          decision: 'deny',
+          reason: 'UNKNOWN_ACTION',
+          action: context.action,
+          origin: context.origin,
+          actorId: context.actorId,
+          sessionId: context.sessionId,
+          requestId: context.requestId,
+          agencyLevel: fallback,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context.metadata
+        })
+        return Object.freeze({ allowed: false, reason: 'UNKNOWN_ACTION', receipt })
+      }
+
+      const baseline = mapped ?? fallback
+      const effectiveLevel =
+        context.agencyLevel !== undefined ? Math.max(baseline, context.agencyLevel) : baseline
+
+      if (!isValidLevel(effectiveLevel) || effectiveLevel > frozenPolicy.maxAgencyLevel) {
+        const receipt = createOpenCodeReceipt({
+          policyId: frozenPolicy.policyId,
+          decision: 'deny',
+          reason: 'AGENCY_THRESHOLD_EXCEEDED',
+          action: context.action,
+          origin: context.origin,
+          actorId: context.actorId,
+          sessionId: context.sessionId,
+          requestId: context.requestId,
+          agencyLevel: isValidLevel(effectiveLevel) ? effectiveLevel : 4,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context.metadata
+        })
+        return Object.freeze({ allowed: false, reason: 'AGENCY_THRESHOLD_EXCEEDED', receipt })
+      }
+
+      const receipt = createOpenCodeReceipt({
+        policyId: frozenPolicy.policyId,
+        decision: 'allow',
+        reason: 'ALLOWED',
+        action: context.action,
+        origin: context.origin,
+        actorId: context.actorId,
+        sessionId: context.sessionId,
+        requestId: context.requestId,
+        agencyLevel: effectiveLevel,
+        maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+        metadata: context.metadata
+      })
+      return Object.freeze({ allowed: true, reason: 'ALLOWED', receipt })
+    } catch {
+      const receipt = createOpenCodeReceipt({
+        policyId: validPolicy ? frozenPolicy.policyId : 'invalid-policy',
+        decision: 'deny',
+        reason: 'GATE_ERROR',
+        action: isNonEmptyString(context?.action) ? context.action : 'error',
+        origin: isNonEmptyString(context?.origin) ? context.origin : 'plugin:opencode',
+        actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'error',
+        agencyLevel: 4,
+        maxAgencyLevel: validPolicy ? frozenPolicy.maxAgencyLevel : 0
+      })
+      return Object.freeze({ allowed: false, reason: 'GATE_ERROR', receipt })
+    }
+  }
+
+  return Object.freeze({
+    policy: frozenPolicy,
+    evaluate,
+    verifyReceipt: verifyOpenCodeActionReceipt
+  })
+}
 
 export interface Upstream {
   readonly hostname: string
@@ -37,6 +414,9 @@ export interface ProxyOptions {
   readonly getImageInput: () => ImageInput
   readonly upstreamTimeoutMs: number
   readonly logger: HostLogger
+  readonly actionGate?: ActionGateProtocol | undefined
+  readonly maxAgencyLevel?: number | undefined
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
 }
 
 export interface StartedOpenAICompatibleProxy {
@@ -167,12 +547,16 @@ function pipeResponse(
   upstreamRes: IncomingMessage,
   res: ServerResponse,
   reqStart: number,
-  options: Pick<ProxyOptions, 'openAICompatTransforms' | 'logger'>
+  options: Pick<ProxyOptions, 'openAICompatTransforms' | 'logger'>,
+  receipt?: ActionReceipt
 ): void {
   upstreamRes.on('error', () => res.destroy())
   const outHeaders: Record<string, string | string[]> = {}
   for (const [key, value] of Object.entries(upstreamRes.headers)) {
     if (value !== undefined && key !== 'content-encoding') outHeaders[key] = value
+  }
+  if (receipt !== undefined) {
+    outHeaders['x-qvac-receipt-hash'] = receipt.receiptHash
   }
   const isSSE = (upstreamRes.headers['content-type'] ?? '').includes('text/event-stream')
   if (options.openAICompatTransforms && isSSE) delete outHeaders['content-length']
@@ -248,7 +632,8 @@ async function forwardToUpstream(
   reqStart: number,
   upstream: Upstream,
   apiKey: string,
-  options: ProxyOptions
+  options: ProxyOptions,
+  receipt?: ActionReceipt
 ): Promise<void> {
   // A caller that gave up while queued must not start work: its `close` already
   // fired, so nothing below would cancel the upstream request.
@@ -276,7 +661,7 @@ async function forwardToUpstream(
         proxyRes.on('end', finish)
         proxyRes.on('close', finish)
         proxyRes.on('error', finish)
-        pipeResponse(proxyRes, res, reqStart, options)
+        pipeResponse(proxyRes, res, reqStart, options, receipt)
       }
     )
     const timer = setTimeout(() => {
@@ -298,18 +683,162 @@ async function forwardToUpstream(
   })
 }
 
+function headerString(value: string | string[] | undefined): string | undefined {
+  if (value === undefined) return undefined
+  return Array.isArray(value) ? value[0] : value
+}
+
+function classifyProxyAction(req: IncomingMessage, rawBody: Buffer): ActionContext {
+  const method = (req.method ?? 'GET').toUpperCase()
+  const url = req.url ?? '/'
+  let action = 'opencode.request'
+  if (method === 'GET' || method === 'HEAD') {
+    action = 'opencode.observe'
+  } else if (method === 'DELETE' || method === 'PUT' || method === 'PATCH') {
+    action = 'opencode.mutate'
+  } else if (isInferenceRequest(req)) {
+    action = 'opencode.chat.completions'
+    if (rawBody.length > 0) {
+      try {
+        const parsed = JSON.parse(rawBody.toString('utf8')) as {
+          tools?: unknown
+          tool_choice?: unknown
+        }
+        const hasTools =
+          (Array.isArray(parsed.tools) && parsed.tools.length > 0) ||
+          (parsed.tool_choice !== undefined && parsed.tool_choice !== 'none')
+        if (hasTools) action = 'opencode.chat.tools'
+      } catch {
+        // Non-JSON payload keeps default inference action.
+      }
+    }
+  }
+
+  const rawActor = headerString(req.headers['x-qvac-actor-id'])
+  const rawOrigin = headerString(req.headers['x-qvac-origin'])
+  const rawAgency = headerString(req.headers['x-qvac-agency-level'])
+  const sessionId = headerString(req.headers['x-qvac-session-id'])
+  const requestId = headerString(req.headers['x-request-id'])
+
+  let agencyLevel: number | undefined
+  if (rawAgency !== undefined) {
+    const trimmed = rawAgency.trim()
+    agencyLevel = trimmed.length === 0 ? Number.NaN : Number(trimmed)
+  }
+
+  return {
+    action,
+    origin: rawOrigin !== undefined ? rawOrigin : 'plugin:opencode',
+    actorId: rawActor !== undefined ? rawActor : 'opencode-proxy-client',
+    ...(agencyLevel !== undefined ? { agencyLevel } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
+    metadata: { method, path: url }
+  }
+}
+
+function evaluateProxyActionGate(
+  req: IncomingMessage,
+  rawBody: Buffer,
+  options: ProxyOptions,
+  gate: ActionGateProtocol
+): GateDecision {
+  const context = classifyProxyAction(req, rawBody)
+  const fallbackMaxLevel = isValidLevel(options.maxAgencyLevel)
+    ? options.maxAgencyLevel
+    : DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY.maxAgencyLevel
+  let decision: GateDecision
+  try {
+    const evaluated = gate.evaluate(context)
+    const valid =
+      evaluated !== null &&
+      typeof evaluated === 'object' &&
+      verifyOpenCodeActionReceipt(evaluated.receipt) &&
+      gate.verifyReceipt(evaluated.receipt) &&
+      evaluated.allowed === (evaluated.receipt.decision === 'allow')
+    decision = valid
+      ? evaluated
+      : Object.freeze({
+          allowed: false,
+          reason: 'GATE_ERROR' as const,
+          receipt: createOpenCodeReceipt({
+            policyId: DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY.policyId,
+            decision: 'deny',
+            reason: 'GATE_ERROR',
+            action: isNonEmptyString(context.action) ? context.action : 'unknown',
+            origin: isNonEmptyString(context.origin) ? context.origin : 'plugin:opencode',
+            actorId: isNonEmptyString(context.actorId) ? context.actorId : 'opencode-proxy-client',
+            agencyLevel: 4,
+            maxAgencyLevel: fallbackMaxLevel
+          })
+        })
+  } catch {
+    decision = Object.freeze({
+      allowed: false,
+      reason: 'GATE_ERROR' as const,
+      receipt: createOpenCodeReceipt({
+        policyId: DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY.policyId,
+        decision: 'deny',
+        reason: 'GATE_ERROR',
+        action: isNonEmptyString(context.action) ? context.action : 'unknown',
+        origin: isNonEmptyString(context.origin) ? context.origin : 'plugin:opencode',
+        actorId: isNonEmptyString(context.actorId) ? context.actorId : 'opencode-proxy-client',
+        agencyLevel: 4,
+        maxAgencyLevel: fallbackMaxLevel
+      })
+    })
+  }
+  options.onActionReceipt?.(decision.receipt)
+  return decision
+}
+
+function rejectActionGateDenied(res: ServerResponse, decision: GateDecision): void {
+  if (res.headersSent) {
+    res.destroy()
+    return
+  }
+  res.writeHead(403, {
+    'content-type': 'application/json',
+    'x-qvac-receipt-hash': decision.receipt.receiptHash,
+    'x-qvac-action-receipt': JSON.stringify(decision.receipt)
+  })
+  res.end(
+    JSON.stringify({
+      error: {
+        message:
+          `Action "${decision.receipt.action}" denied by ActionGate (${decision.reason}): ` +
+          `agencyLevel=${decision.receipt.agencyLevel} maxAgencyLevel=${decision.receipt.maxAgencyLevel}`,
+        type: 'action_gate_denied',
+        code: 'action_gate_denied',
+        reason: decision.reason,
+        receipt: decision.receipt
+      }
+    })
+  )
+}
+
 async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
   rawBody: Buffer,
   reqStart: number,
   options: ProxyOptions,
-  runInference: SerializedRunner
+  runInference: SerializedRunner,
+  gate: ActionGateProtocol
 ): Promise<void> {
   // Defense in depth: the connection handler already refuses unauthenticated
   // callers before a body is read, so reaching this is a wiring mistake.
   if (!isProxyAuthorized(req, options.proxyToken)) {
     rejectUnauthorized(req, res, options.logger)
+    return
+  }
+
+  const gateDecision = evaluateProxyActionGate(req, rawBody, options, gate)
+  if (!gateDecision.allowed) {
+    options.logger.trace(
+      `403 ${req.method ?? '?'} ${req.url ?? '?'} action_gate=${gateDecision.reason} receipt=${gateDecision.receipt.receiptId}`
+    )
+    rejectActionGateDenied(res, gateDecision)
     return
   }
 
@@ -353,17 +882,26 @@ async function handleRequest(
   }
 
   if (isInferenceRequest(req)) {
-    await runInference(() => forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options))
+    await runInference(() =>
+      forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options, gateDecision.receipt)
+    )
     return
   }
 
-  await forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options)
+  await forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options, gateDecision.receipt)
 }
 
 export function startOpenAICompatibleProxy(
   options: ProxyOptions
 ): Promise<StartedOpenAICompatibleProxy> {
   const runInference = createSerializedRunner()
+  const gate =
+    options.actionGate ??
+    createOpenCodeActionGate({
+      ...DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+      maxAgencyLevel:
+        options.maxAgencyLevel ?? DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY.maxAgencyLevel
+    })
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     res.on('error', () => {})
     req.on('error', () => {})
@@ -378,12 +916,18 @@ export function startOpenAICompatibleProxy(
     const chunks: Buffer[] = []
     req.on('data', (c: Buffer) => chunks.push(c))
     req.on('end', () => {
-      void handleRequest(req, res, Buffer.concat(chunks), reqStart, options, runInference).catch(
-        (err: unknown) => {
-          options.logger.trace(`proxy request error: ${String(err)}`)
-          writeProxyError(res, 500, 'qvac serve proxy internal error')
-        }
-      )
+      void handleRequest(
+        req,
+        res,
+        Buffer.concat(chunks),
+        reqStart,
+        options,
+        runInference,
+        gate
+      ).catch((err: unknown) => {
+        options.logger.trace(`proxy request error: ${String(err)}`)
+        writeProxyError(res, 500, 'qvac serve proxy internal error')
+      })
     })
   })
   server.on('error', (err) => options.logger.trace(`proxy server error: ${String(err)}`))

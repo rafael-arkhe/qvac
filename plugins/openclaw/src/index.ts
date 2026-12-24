@@ -2,7 +2,22 @@ import { definePluginEntry } from 'openclaw/plugin-sdk/plugin-entry'
 
 import { registerQvacProvider } from './provider-config.js'
 
-export { createQvacServeModels, resolveOptions } from './provider-config.js'
+export {
+  DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY,
+  OpenClawActionGateError,
+  createOpenClawActionGate,
+  createQvacServeModels,
+  prepareQvacRuntimeAuth,
+  resolveOptions,
+  verifyOpenClawActionReceipt,
+  type ActionContext,
+  type ActionGateProtocol,
+  type ActionGateReason,
+  type ActionReceipt,
+  type AgencyThresholdPolicy,
+  type GateDecision,
+  type OpenClawRuntimeAuthGateOptions
+} from './provider-config.js'
 
 const configProperties = {
   model: { type: 'string', description: 'QVAC catalog model id to preload and use by default.' },
@@ -47,6 +62,10 @@ const configProperties = {
   timeoutSeconds: {
     type: 'number',
     description: 'HTTP request timeout OpenClaw should use for local QVAC requests.'
+  },
+  maxAgencyLevel: {
+    type: 'number',
+    description: 'Maximum agency level permitted by the fail-closed ActionGate (default 2).'
   }
 }
 

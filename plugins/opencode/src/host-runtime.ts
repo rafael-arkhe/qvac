@@ -165,6 +165,7 @@ export async function startManagedServeHost(
     openAICompatTransforms: config.openAICompatTransforms,
     getImageInput: () => imageInput,
     upstreamTimeoutMs: config.upstreamTimeoutMs,
+    maxAgencyLevel: config.maxAgencyLevel,
     logger
   })
   const proxyBaseURL = `http://127.0.0.1:${proxy.port}/v1`
