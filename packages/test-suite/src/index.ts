@@ -58,6 +58,17 @@ export { defineTests } from './core/define-tests.js'
 export { defineConfig } from './types/config.js'
 
 // Core exports
+export {
+  resolveCommitSha,
+  createSeededPrng,
+  createDefaultContainmentExecutor,
+  computeManifestDigest,
+  computeEmpiricalDeltas,
+  computePairedStatistics,
+  runAblationExperiment,
+  validateExperimentManifest
+} from './core/ablation-harness.js'
+export type { DefaultContainmentOptions } from './core/ablation-harness.js'
 export { BatchOrchestrator } from './core/batch-orchestrator.js'
 export { ConsumerBase } from './core/consumer-base.js'
 export { StepInterpreter, StepIncompleteError } from './core/step-interpreter.js'
