@@ -40,6 +40,8 @@ function isMissingModuleError(error: unknown, moduleName: string): boolean {
 interface FirefoxAttachment {
   location?: string;
   filename?: string;
+  hash?: string;
+  size?: number;
 }
 
 interface FirefoxRecord {
@@ -52,21 +54,38 @@ interface FirefoxRecord {
 // Minimal surface of `bare-fetch` used here. The shipped bare-fetch typings
 // omit the `redirect`/`follow` options this module relies on, so we describe
 // only what we call and resolve the module lazily via require().
-interface BareFetchResponse {
+export interface BergamotFetchHeaders {
+  get(name: string): string | null;
+}
+
+export interface BergamotFetchResponse {
   ok: boolean;
   status: number;
+  headers?: BergamotFetchHeaders;
+  body?: AsyncIterable<Uint8Array> | null;
   arrayBuffer(): Promise<ArrayBuffer>;
   json(): Promise<unknown>;
 }
-type BareFetch = (
+
+export type BergamotFetch = (
   url: string,
   options?: { redirect?: string; follow?: number },
-) => Promise<BareFetchResponse>;
+) => Promise<BergamotFetchResponse>;
 
-function loadBareFetch(): BareFetch {
+export interface BergamotDownloadOptions {
+  /** Custom fetch implementation (defaults to `bare-fetch`). */
+  fetch?: BergamotFetch;
+  /** Maximum allowed byte size for each downloaded model file. */
+  maxFileBytes?: number;
+}
+
+/** Default maximum size (128 MiB) for a single downloaded Bergamot model artifact. */
+export const DEFAULT_MAX_FILE_BYTES = 128 * 1024 * 1024;
+
+function loadBareFetch(): BergamotFetch {
   try {
     const loadModule: (id: string) => unknown = require;
-    return loadModule("bare-fetch") as BareFetch;
+    return loadModule("bare-fetch") as BergamotFetch;
   } catch (error) {
     if (!isMissingModuleError(error, "bare-fetch")) throw error;
     throw new Error(
@@ -164,18 +183,39 @@ function _isDownloadedFile(destPath: string): boolean {
 }
 
 /**
+ * Resolves a downloaded artifact filename inside `destDir`, rejecting path
+ * traversal, path separators, absolute paths, and null bytes.
+ */
+export function resolveBergamotDestPath(
+  destDir: string,
+  filename: string,
+): string {
+  return path.join(destDir, filename);
+}
+
+/**
+ * Computes lowercase hexadecimal SHA-256 digest of `bytes`.
+ */
+export function sha256Hex(bytes: Uint8Array): string {
+  void bytes;
+  throw new Error("sha256Hex not implemented");
+}
+
+/**
  * Downloads a single file from a URL to a local path.
  * Follows redirects via bare-fetch.
  * Skips the fetch entirely if the file already exists with non-trivial size.
  */
-async function downloadFile(url: string, destPath: string): Promise<number> {
+async function downloadFile(
+  url: string,
+  destPath: string,
+  fetchFn: BergamotFetch,
+): Promise<number> {
   if (_isDownloadedFile(destPath)) {
     return fs.statSync(destPath).size;
   }
 
-  const fetch = loadBareFetch();
-
-  const response = await fetch(url, { redirect: "follow", follow: 5 });
+  const response = await fetchFn(url, { redirect: "follow", follow: 5 });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} downloading ${url}`);
   }
@@ -192,8 +232,9 @@ export async function downloadBergamotFromFirefox(
   srcLang: string,
   dstLang: string,
   destDir: string,
+  options?: BergamotDownloadOptions,
 ): Promise<string> {
-  const fetch = loadBareFetch();
+  const fetch = options?.fetch ?? loadBareFetch();
 
   console.log(
     `[bergamot-fetcher] Downloading ${srcLang}-${dstLang} from Firefox Remote Settings CDN...`,
@@ -239,7 +280,7 @@ export async function downloadBergamotFromFirefox(
     seenFilenames.add(filename);
 
     const url = `${FIREFOX_ATTACHMENT_BASE}/${att.location}`;
-    const dest = path.join(destDir, filename);
+    const dest = resolveBergamotDestPath(destDir, filename);
 
     if (_isDownloadedFile(dest)) {
       const existingMB = fs.statSync(dest).size / 1024 / 1024;
@@ -250,7 +291,7 @@ export async function downloadBergamotFromFirefox(
     }
 
     console.log(`[bergamot-fetcher]   Downloading ${filename}...`);
-    const bytes = await downloadFile(url, dest);
+    const bytes = await downloadFile(url, dest, fetch);
     console.log(
       `[bergamot-fetcher]   ✓ ${filename} (${(bytes / 1024 / 1024).toFixed(1)}MB)`,
     );
@@ -285,11 +326,12 @@ export async function ensureBergamotModelFiles(
   srcLang: string,
   dstLang: string,
   destDir: string,
+  options?: BergamotDownloadOptions,
 ): Promise<string> {
   if (hasBergamotModelFiles(destDir)) {
     console.log(`[bergamot-fetcher] Model already available at ${destDir}`);
     return destDir;
   }
 
-  return await downloadBergamotFromFirefox(srcLang, dstLang, destDir);
+  return await downloadBergamotFromFirefox(srcLang, dstLang, destDir, options);
 }

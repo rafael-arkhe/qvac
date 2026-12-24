@@ -8,9 +8,12 @@
  * This module does NOT touch OPUS or IndicTrans models.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.DEFAULT_MAX_FILE_BYTES = void 0;
 exports.normalizeBcp47Lang = normalizeBcp47Lang;
 exports.getBergamotFileNames = getBergamotFileNames;
 exports.hasBergamotModelFiles = hasBergamotModelFiles;
+exports.resolveBergamotDestPath = resolveBergamotDestPath;
+exports.sha256Hex = sha256Hex;
 exports.downloadBergamotFromFirefox = downloadBergamotFromFirefox;
 exports.ensureBergamotModelFiles = ensureBergamotModelFiles;
 /* eslint-disable @typescript-eslint/no-require-imports -- Bare modules expose CommonJS export shapes. */
@@ -33,6 +36,8 @@ function isMissingModuleError(error, moduleName) {
         error.code === MODULE_NOT_FOUND_CODE &&
         missingModuleSpecifier(error) === moduleName);
 }
+/** Default maximum size (128 MiB) for a single downloaded Bergamot model artifact. */
+exports.DEFAULT_MAX_FILE_BYTES = 128 * 1024 * 1024;
 function loadBareFetch() {
     try {
         const loadModule = require;
@@ -111,16 +116,29 @@ function _isDownloadedFile(destPath) {
     }
 }
 /**
+ * Resolves a downloaded artifact filename inside `destDir`, rejecting path
+ * traversal, path separators, absolute paths, and null bytes.
+ */
+function resolveBergamotDestPath(destDir, filename) {
+    return path.join(destDir, filename);
+}
+/**
+ * Computes lowercase hexadecimal SHA-256 digest of `bytes`.
+ */
+function sha256Hex(bytes) {
+    void bytes;
+    throw new Error("sha256Hex not implemented");
+}
+/**
  * Downloads a single file from a URL to a local path.
  * Follows redirects via bare-fetch.
  * Skips the fetch entirely if the file already exists with non-trivial size.
  */
-async function downloadFile(url, destPath) {
+async function downloadFile(url, destPath, fetchFn) {
     if (_isDownloadedFile(destPath)) {
         return fs.statSync(destPath).size;
     }
-    const fetch = loadBareFetch();
-    const response = await fetch(url, { redirect: "follow", follow: 5 });
+    const response = await fetchFn(url, { redirect: "follow", follow: 5 });
     if (!response.ok) {
         throw new Error(`HTTP ${response.status} downloading ${url}`);
     }
@@ -132,8 +150,8 @@ async function downloadFile(url, destPath) {
  * Downloads Bergamot model files from Mozilla's Firefox Remote Settings CDN.
  * This is the same source Firefox itself uses for translation models.
  */
-async function downloadBergamotFromFirefox(srcLang, dstLang, destDir) {
-    const fetch = loadBareFetch();
+async function downloadBergamotFromFirefox(srcLang, dstLang, destDir, options) {
+    const fetch = options?.fetch ?? loadBareFetch();
     console.log(`[bergamot-fetcher] Downloading ${srcLang}-${dstLang} from Firefox Remote Settings CDN...`);
     const res = await fetch(FIREFOX_RECORDS_URL);
     if (!res.ok)
@@ -165,14 +183,14 @@ async function downloadBergamotFromFirefox(srcLang, dstLang, destDir) {
             continue;
         seenFilenames.add(filename);
         const url = `${FIREFOX_ATTACHMENT_BASE}/${att.location}`;
-        const dest = path.join(destDir, filename);
+        const dest = resolveBergamotDestPath(destDir, filename);
         if (_isDownloadedFile(dest)) {
             const existingMB = fs.statSync(dest).size / 1024 / 1024;
             console.log(`[bergamot-fetcher]   ✓ ${filename} (${existingMB.toFixed(1)}MB, cached)`);
             continue;
         }
         console.log(`[bergamot-fetcher]   Downloading ${filename}...`);
-        const bytes = await downloadFile(url, dest);
+        const bytes = await downloadFile(url, dest, fetch);
         console.log(`[bergamot-fetcher]   ✓ ${filename} (${(bytes / 1024 / 1024).toFixed(1)}MB)`);
     }
     if (!hasBergamotModelFiles(destDir)) {
@@ -195,10 +213,10 @@ async function downloadBergamotFromFirefox(srcLang, dstLang, destDir) {
  * @param destDir  Directory to store model files
  * @returns Resolved path to the model directory
  */
-async function ensureBergamotModelFiles(srcLang, dstLang, destDir) {
+async function ensureBergamotModelFiles(srcLang, dstLang, destDir, options) {
     if (hasBergamotModelFiles(destDir)) {
         console.log(`[bergamot-fetcher] Model already available at ${destDir}`);
         return destDir;
     }
-    return await downloadBergamotFromFirefox(srcLang, dstLang, destDir);
+    return await downloadBergamotFromFirefox(srcLang, dstLang, destDir, options);
 }

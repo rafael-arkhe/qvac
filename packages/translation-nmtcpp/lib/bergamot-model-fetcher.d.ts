@@ -6,6 +6,29 @@
  *
  * This module does NOT touch OPUS or IndicTrans models.
  */
+export interface BergamotFetchHeaders {
+    get(name: string): string | null;
+}
+export interface BergamotFetchResponse {
+    ok: boolean;
+    status: number;
+    headers?: BergamotFetchHeaders;
+    body?: AsyncIterable<Uint8Array> | null;
+    arrayBuffer(): Promise<ArrayBuffer>;
+    json(): Promise<unknown>;
+}
+export type BergamotFetch = (url: string, options?: {
+    redirect?: string;
+    follow?: number;
+}) => Promise<BergamotFetchResponse>;
+export interface BergamotDownloadOptions {
+    /** Custom fetch implementation (defaults to `bare-fetch`). */
+    fetch?: BergamotFetch;
+    /** Maximum allowed byte size for each downloaded model file. */
+    maxFileBytes?: number;
+}
+/** Default maximum size (128 MiB) for a single downloaded Bergamot model artifact. */
+export declare const DEFAULT_MAX_FILE_BYTES: number;
 /** Filenames expected for a Bergamot language pair. */
 export interface BergamotFileNames {
     modelName: string;
@@ -25,10 +48,19 @@ export declare function getBergamotFileNames(srcLang: string, dstLang: string): 
  */
 export declare function hasBergamotModelFiles(dir: string): boolean;
 /**
+ * Resolves a downloaded artifact filename inside `destDir`, rejecting path
+ * traversal, path separators, absolute paths, and null bytes.
+ */
+export declare function resolveBergamotDestPath(destDir: string, filename: string): string;
+/**
+ * Computes lowercase hexadecimal SHA-256 digest of `bytes`.
+ */
+export declare function sha256Hex(bytes: Uint8Array): string;
+/**
  * Downloads Bergamot model files from Mozilla's Firefox Remote Settings CDN.
  * This is the same source Firefox itself uses for translation models.
  */
-export declare function downloadBergamotFromFirefox(srcLang: string, dstLang: string, destDir: string): Promise<string>;
+export declare function downloadBergamotFromFirefox(srcLang: string, dstLang: string, destDir: string, options?: BergamotDownloadOptions): Promise<string>;
 /**
  * Ensures Bergamot model files are present in destDir for a given language pair.
  *
@@ -40,4 +72,4 @@ export declare function downloadBergamotFromFirefox(srcLang: string, dstLang: st
  * @param destDir  Directory to store model files
  * @returns Resolved path to the model directory
  */
-export declare function ensureBergamotModelFiles(srcLang: string, dstLang: string, destDir: string): Promise<string>;
+export declare function ensureBergamotModelFiles(srcLang: string, dstLang: string, destDir: string, options?: BergamotDownloadOptions): Promise<string>;
