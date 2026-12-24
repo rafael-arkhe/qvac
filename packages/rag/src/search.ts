@@ -9,14 +9,8 @@ import {
 } from './db/records.js'
 import type { HyperDBReader } from './db/db-types.js'
 import { selectDiverse } from './diversify.js'
-import { extractAsmMetadata, isDocumentRetired } from './documents.js'
-import type {
-  SearchAsmFilter,
-  SearchCitation,
-  SearchHit,
-  SearchScope,
-  VectorEncoding
-} from './types.js'
+import { extractMemoryEntry, isRetiredDocument } from './memory.js'
+import type { SearchCitation, SearchHit, SearchScope, VectorEncoding } from './types.js'
 
 // Rows decoded and scored per step. Memory stays bounded by this and by k (with
 // `perDocument`, k documents of at most `perDocument` hits each).
@@ -34,8 +28,8 @@ export interface SearchOptions {
   perDocument?: number
   // Hits scoring below it are dropped before `perDocument` and `k` apply.
   minScore?: number
-  // Explicit optional ASM metadata filter; omitted preserves unfiltered search.
-  filter?: SearchAsmFilter
+  // When true, retired working memory entries are included. Defaults to false.
+  includeRetired?: boolean
 }
 
 interface Ranked {
@@ -62,7 +56,10 @@ export async function scanSearch(
   checkQuery(space, scope, { vector: query, spaceId })
   if (scope.documentIds !== undefined && scope.documentIds.length === 0) return []
 
-  const ranges = await resolveRanges(reader, scope, options.strict, options.filter)
+  const includeRetired = options.includeRetired === true
+  const ranges = await resolveRanges(reader, scope, options.strict, includeRetired)
+  const retiredCache =
+    scope.documentIds === undefined && !includeRetired ? new Map<string, boolean>() : null
   const cosine = space.metric === 'cosine'
   const queryNorm = cosine ? norm(query, 0, query.length) : 1
   const dims = space.dimensions
@@ -113,6 +110,18 @@ export async function scanSearch(
 
   for (const range of ranges) {
     for await (const chunk of reader.find<ChunkRecord>(CHUNKS, range)) {
+      if (retiredCache) {
+        let retired = retiredCache.get(chunk.documentId)
+        if (retired === undefined) {
+          const doc = await reader.get<DocumentRecord>(DOCUMENTS, {
+            namespace: scope.namespace,
+            documentId: chunk.documentId
+          })
+          retired = doc ? isRetiredDocument(doc) : false
+          retiredCache.set(chunk.documentId, retired)
+        }
+        if (retired) continue
+      }
       checkStoredVector(chunk, dims, encoding)
       decodeVectorInto(chunk.vector, vectors, batch.length * dims, dims, encoding)
       batch.push(chunk)
@@ -214,6 +223,8 @@ export async function attachDocumentDetails(
     if (!document) continue
     hit.chunkCount = document.chunkCount
     if (document.metadata) hit.documentMetadata = document.metadata
+    const memory = extractMemoryEntry(document)
+    if (memory) hit.memory = memory
     hit.citation = citationOf(document.metadata, hit.metadataJson)
   }
 }
@@ -253,70 +264,18 @@ function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-export function hasActiveAsmFilter(filter: SearchAsmFilter | undefined): boolean {
-  return (
-    filter !== undefined && (filter.excludeRetired === true || filter.maxUncertainty !== undefined)
-  )
-}
-
-export function matchesAsmFilter(document: DocumentRecord, filter: SearchAsmFilter): boolean {
-  if (filter.excludeRetired === true && isDocumentRetired(document.metadata)) {
-    return false
-  }
-  if (filter.maxUncertainty !== undefined) {
-    const uncertainty = extractAsmMetadata(document.metadata)?.uncertainty
-    if (uncertainty !== undefined && uncertainty.score > filter.maxUncertainty) {
-      return false
-    }
-  }
-  return true
-}
-
-export async function resolveFilteredDocuments(
-  reader: HyperDBReader,
-  scope: SearchScope,
-  strict: boolean,
-  filter: SearchAsmFilter
-): Promise<DocumentRecord[]> {
-  if (scope.documentIds !== undefined) {
-    const documents = await resolveDocuments(reader, scope, strict)
-    return documents.filter((document) => matchesAsmFilter(document, filter))
-  }
-  const { namespace } = scope
-  const matched: DocumentRecord[] = []
-  for await (const document of reader.find<DocumentRecord>(DOCUMENTS, {
-    gte: { namespace },
-    lte: { namespace }
-  })) {
-    if (matchesAsmFilter(document, filter)) matched.push(document)
-  }
-  return matched
-}
-
 // Resolves the scope to key ranges over current-generation chunks.
 async function resolveRanges(
   reader: HyperDBReader,
   scope: SearchScope,
   strict: boolean,
-  filter?: SearchAsmFilter
+  includeRetired: boolean
 ): Promise<object[]> {
   const { namespace, documentIds } = scope
-  if (hasActiveAsmFilter(filter)) {
-    const documents = await resolveFilteredDocuments(
-      reader,
-      scope,
-      strict,
-      filter as SearchAsmFilter
-    )
-    return documents.map((document) => {
-      const key = { namespace, documentId: document.documentId, generation: document.generation }
-      return { gte: key, lte: key }
-    })
-  }
   if (documentIds === undefined) {
     return [{ gte: { namespace }, lte: { namespace } }]
   }
-  return (await resolveDocuments(reader, scope, strict)).map((document) => {
+  return (await resolveDocuments(reader, scope, strict, includeRetired)).map((document) => {
     const key = { namespace, documentId: document.documentId, generation: document.generation }
     return { gte: key, lte: key }
   })
@@ -325,10 +284,12 @@ async function resolveRanges(
 // Reads the scope's documents. When `strict`, a document that isn't in the
 // namespace fails the whole search; otherwise it is skipped, so a bound scope
 // whose documents were deleted degrades to fewer or no hits instead of an error.
+// Retired working memory documents are excluded unless `includeRetired` is true.
 export async function resolveDocuments(
   reader: HyperDBReader,
   scope: SearchScope,
-  strict: boolean
+  strict: boolean,
+  includeRetired = false
 ): Promise<DocumentRecord[]> {
   const { namespace, documentIds = [] } = scope
   const documents = await Promise.all(
@@ -339,7 +300,7 @@ export async function resolveDocuments(
   const found: DocumentRecord[] = []
   documents.forEach((document, i) => {
     if (document) {
-      found.push(document)
+      if (includeRetired || !isRetiredDocument(document)) found.push(document)
       return
     }
     if (!strict) return

@@ -3,6 +3,15 @@ import qvacCrypto from '#crypto'
 
 import { QvacErrorRAG, ERR_CODES, toRagError } from './errors.js'
 import {
+  ASM_METADATA_KEY,
+  buildRetiredMetadata,
+  readStoredEnvelope,
+  type MemoryRetirementRecord,
+  type RetireDocumentParams,
+  type RetireDocumentResult
+} from './memory.js'
+import { rowSizeProblem } from './limits.js'
+import {
   encodingOf,
   F16_MAX,
   MAX_NATIVE_ID,
@@ -25,19 +34,11 @@ import {
   type NamespaceRecord,
   type SpaceRecord
 } from './db/records.js'
-import { markRetiredMetadata, mergeUncertaintyMetadata } from './documents.js'
-import { rowSizeProblem } from './limits.js'
 import { DEFAULT_INDEX_STORAGE, type IndexRegistry } from './vector-index/registry.js'
 import { TURBOVEC_MAX_COMPONENT } from './vector-index/native.js'
 import type { ValidDocument } from './input.js'
 import type { HyperDBInstance, HyperDBReader, HyperDBTransaction } from './db/db-types.js'
-import type {
-  AsmDocumentMetadata,
-  AsmRetirementMetadata,
-  AsmUncertaintyMetadata,
-  IndexStorage,
-  VectorEncoding
-} from './types.js'
+import type { IndexStorage, VectorEncoding } from './types.js'
 
 // Writes `document` as `generation`, replacing `previous` when there is one,
 // and commits the batch. Shared by ingest and import, so both keep native
@@ -86,13 +87,42 @@ export async function writeGeneration(
     })
   }
 
+  const previousEnvelope = previous ? readStoredEnvelope(previous.metadata) : null
+  const nextEnvelope = readStoredEnvelope(document.metadata)
+  const metadata =
+    previousEnvelope && previousEnvelope.retirement_history.length > 0 && nextEnvelope
+      ? {
+          ...document.metadata,
+          [ASM_METADATA_KEY]: {
+            ...nextEnvelope,
+            retirement_history: [
+              ...previousEnvelope.retirement_history,
+              ...nextEnvelope.retirement_history
+            ]
+          }
+        }
+      : document.metadata
+  const effectiveContentHash =
+    metadata === document.metadata
+      ? contentHash
+      : hashContent(
+          ns.spaceId,
+          metadata,
+          document.chunks.map((chunk) => ({
+            id: chunk.id,
+            content: chunk.content,
+            metadataJson: chunk.metadataJson
+          })),
+          document.chunks.map((chunk) => chunk.embedding)
+        )
+
   await tx.insert(DOCUMENTS, {
     namespace,
     documentId: document.id,
     generation,
     chunkCount: document.chunks.length,
-    contentHash,
-    metadata: document.metadata,
+    contentHash: effectiveContentHash,
+    metadata,
     updatedAt: new Date(),
     revision: ns.revision + 1
   })
@@ -103,55 +133,45 @@ export async function writeGeneration(
   return { revision, removedChunks: removed.length }
 }
 
-// Non-destructively updates ASM uncertainty metadata on an existing document.
-// Preserves generation, chunks, native IDs and index rows without writing tombstones.
-export async function updateDocumentUncertainty(
-  tx: HyperDBTransaction,
-  indexes: IndexRegistry,
-  ns: NamespaceRecord,
-  space: SpaceRecord,
-  document: DocumentRecord,
-  uncertainty: AsmUncertaintyMetadata
-): Promise<{ revision: number; asm: AsmDocumentMetadata }> {
-  const { metadata, asm } = mergeUncertaintyMetadata(document.metadata, uncertainty)
-  const { revision } = await writeDocumentMetadata(tx, indexes, ns, space, document, metadata)
-  return { revision, asm }
-}
-
-// Non-destructively marks an existing document as retired in ASM metadata.
-// Chunks, native IDs and generation remain persisted and no tombstone is created.
+// Non-destructively retires a working memory document: preserves the document
+// row, all of its chunks and native IDs (no DELETE, no tombstone), records the
+// retirement trail and optional `superseded_by` link, and advances the
+// namespace revision so open indexes stay aligned.
 export async function retireDocument(
   tx: HyperDBTransaction,
   indexes: IndexRegistry,
   ns: NamespaceRecord,
   space: SpaceRecord,
   document: DocumentRecord,
-  retirement: AsmRetirementMetadata,
-  uncertainty?: AsmUncertaintyMetadata
-): Promise<{ revision: number; asm: AsmDocumentMetadata }> {
-  const { metadata, asm } = markRetiredMetadata(document.metadata, retirement, uncertainty)
-  const { revision } = await writeDocumentMetadata(tx, indexes, ns, space, document, metadata)
-  return { revision, asm }
-}
-
-async function writeDocumentMetadata(
-  tx: HyperDBTransaction,
-  indexes: IndexRegistry,
-  ns: NamespaceRecord,
-  space: SpaceRecord,
-  document: DocumentRecord,
-  nextMetadata: Record<string, unknown>
-): Promise<{ revision: number }> {
-  const namespace = ns.name
-  const problem = rowSizeProblem(namespace, document.documentId, nextMetadata, [], 0)
+  params: Omit<RetireDocumentParams, 'namespace' | 'documentId'>
+): Promise<RetireDocumentResult> {
+  const { namespace, documentId, generation } = document
+  if (params.superseded_by === documentId) {
+    throw new QvacErrorRAG({
+      code: ERR_CODES.INVALID_INPUT,
+      adds: `document '${documentId}' cannot supersede itself`
+    })
+  }
+  const retirement: MemoryRetirementRecord = {
+    document_id: documentId,
+    namespace,
+    generation,
+    retired_at: new Date().toISOString(),
+    reason: params.reason,
+    ...(params.superseded_by !== undefined ? { superseded_by: params.superseded_by } : {}),
+    ...(params.retired_by !== undefined ? { retired_by: params.retired_by } : {}),
+    ...(params.candidate_act_id !== undefined ? { candidate_act_id: params.candidate_act_id } : {})
+  }
+  const updatedMetadata = buildRetiredMetadata(document, retirement)
+  const problem = rowSizeProblem(namespace, documentId, updatedMetadata, [], 0)
   if (problem) throw new QvacErrorRAG({ code: ERR_CODES.INVALID_INPUT, adds: problem })
 
-  const contentHash = await recomputeContentHash(tx, ns, space, document, nextMetadata)
+  const contentHash = await recomputeContentHash(tx, ns, space, document, updatedMetadata)
   const revision = ns.revision + 1
   await tx.insert(DOCUMENTS, {
     ...document,
     contentHash,
-    metadata: nextMetadata,
+    metadata: updatedMetadata,
     updatedAt: new Date(),
     revision
   })
@@ -159,7 +179,7 @@ async function writeDocumentMetadata(
   await indexes.prune(tx, namespace)
   await tx.flush()
   await indexes.apply(namespace, revision, [], () => new Float32Array(0), [])
-  return { revision }
+  return { documentId, generation, revision, status: 'retired', retirement }
 }
 
 async function recomputeContentHash(

@@ -37,11 +37,11 @@ import {
   parseListDocuments,
   parseNamespaceName,
   parseReadDocument,
+  parseReadMemoryAudit,
   parseRetireDocument,
   parseScopedListDocuments,
   parseScopedReadDocument,
   parseSearch,
-  parseUpdateDocumentUncertainty,
   checkRows,
   parseVectorEncoding,
   type ParsedDocument,
@@ -60,14 +60,18 @@ import {
   newLineageId,
   hashContent,
   readNamespace,
-  retireDocument as persistRetiredDocument,
+  retireDocument as retireDocumentRow,
   storageOf,
-  updateDocumentUncertainty as persistDocumentUncertainty,
   withSnapshot,
   writeGeneration
 } from './writes.js'
 import { clearUnlinked, withTransaction } from './db/transactions.js'
-import { listDocumentPage, outOfScope, readDocumentPage } from './documents.js'
+import {
+  listDocumentPage,
+  outOfScope,
+  readDocumentPage,
+  readMemoryAudit as readMemoryAuditRow
+} from './documents.js'
 import { dropNamespaceRows, listNamespaceSummaries } from './namespaces.js'
 import { exportFrames } from './transfer/export.js'
 import { importStream } from './transfer/import.js'
@@ -121,10 +125,12 @@ import type {
   IngestParams,
   IngestResult,
   ListDocumentsParams,
+  MemoryAuditTrail,
   NamespaceInfo,
   NamespaceSummary,
   Rag,
   ReadDocumentParams,
+  ReadMemoryAuditParams,
   RetireDocumentParams,
   RetireDocumentResult,
   ScopedListDocumentsParams,
@@ -133,9 +139,7 @@ import type {
   ScopedSearchParams,
   SearchHit,
   SearchParams,
-  SearchScope,
-  UpdateDocumentUncertaintyParams,
-  UpdateDocumentUncertaintyResult
+  SearchScope
 } from './types.js'
 
 const CORE_NAME = 'qvac-rag'
@@ -660,58 +664,14 @@ export function createRag(options: CreateRagOptions): Rag {
     })
   }
 
-  async function updateDocumentUncertainty(
-    params: UpdateDocumentUncertaintyParams
-  ): Promise<UpdateDocumentUncertaintyResult> {
-    const { namespace, documentId, uncertainty } = parseUpdateDocumentUncertainty(params)
-    const indexRegistry = registry()
-    return await withTransaction(database(), async (tx) => {
-      const { ns, space } = await readNamespace(tx, namespace)
-      const document = await tx.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      if (!document) throw outOfScope(namespace, documentId)
-      const { revision, asm } = await persistDocumentUncertainty(
-        tx,
-        indexRegistry,
-        ns,
-        space,
-        document,
-        uncertainty
-      )
-      return {
-        namespace,
-        documentId,
-        generation: document.generation,
-        chunkCount: document.chunkCount,
-        revision,
-        asm
-      }
-    })
-  }
-
   async function retireDocument(params: RetireDocumentParams): Promise<RetireDocumentResult> {
-    const { namespace, documentId, retirement, uncertainty } = parseRetireDocument(params)
+    const { namespace, documentId, ...details } = parseRetireDocument(params)
     const indexRegistry = registry()
     return await withTransaction(database(), async (tx) => {
       const { ns, space } = await readNamespace(tx, namespace)
       const document = await tx.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
       if (!document) throw outOfScope(namespace, documentId)
-      const { revision, asm } = await persistRetiredDocument(
-        tx,
-        indexRegistry,
-        ns,
-        space,
-        document,
-        retirement,
-        uncertainty
-      )
-      return {
-        namespace,
-        documentId,
-        generation: document.generation,
-        chunkCount: document.chunkCount,
-        revision,
-        asm
-      }
+      return await retireDocumentRow(tx, indexRegistry, ns, space, document, details)
     })
   }
 
@@ -726,7 +686,7 @@ export function createRag(options: CreateRagOptions): Rag {
       strict: true,
       perDocument: request.perDocument,
       minScore: request.minScore,
-      filter: request.filter,
+      includeRetired: request.includeRetired,
       signal: request.signal
     })
   }
@@ -736,6 +696,14 @@ export function createRag(options: CreateRagOptions): Rag {
     return await withSnapshot(database(), async (reader) => {
       await getNamespace(reader, namespace)
       return await readDocumentPage(reader, namespace, request)
+    })
+  }
+
+  async function readMemoryAudit(params: ReadMemoryAuditParams): Promise<MemoryAuditTrail> {
+    const { namespace, documentId } = parseReadMemoryAudit(params)
+    return await withSnapshot(database(), async (reader) => {
+      await getNamespace(reader, namespace)
+      return await readMemoryAuditRow(reader, namespace, documentId)
     })
   }
 
@@ -895,7 +863,7 @@ export function createRag(options: CreateRagOptions): Rag {
           strict: false,
           perDocument: request.perDocument,
           minScore: request.minScore,
-          filter: request.filter,
+          includeRetired: request.includeRetired,
           signal: request.signal
         })
       }
@@ -971,10 +939,10 @@ export function createRag(options: CreateRagOptions): Rag {
     createNamespace: (params) => track(() => createNamespace(params)),
     ingest: (params, options) => track(() => ingest(params, options)),
     deleteDocuments: (params) => track(() => deleteDocuments(params)),
-    updateDocumentUncertainty: (params) => track(() => updateDocumentUncertainty(params)),
     retireDocument: (params) => track(() => retireDocument(params)),
     search: (params) => track(() => search(params)),
     readDocument: (params) => track(() => readDocument(params)),
+    readMemoryAudit: (params) => track(() => readMemoryAudit(params)),
     listDocuments: (params) => track(() => listDocuments(params)),
     exportNamespace,
     importNamespace: (params, options) => track(() => importNamespace(params, options)),
