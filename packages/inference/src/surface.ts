@@ -332,3 +332,19 @@ export type { ProfilerRuntimeOptions, ProfilerExport } from '@/profiling/index'
 export type { RpcServerProvider, RpcServerHandle } from '@/schemas/rpc-server'
 
 export { getRpcDeviceMap, type RpcDeviceMapping } from '@/rpc/device-map'
+
+export {
+  REGISTRY_PROTOCOL_VERSION,
+  ENFORCEMENT_MODE_FAIL_CLOSED,
+  REGISTRY_PROTOCOL_ERROR_CODES,
+  type RegistryProtocolErrorCode,
+  type ModelProvenanceRecord,
+  type AllowedInterfacePolicy,
+  type CanonicalFitProjectionRow,
+  type CanonicalFitBuftOverride,
+  type CanonicalFitPlan,
+  type CanonicalModelFitMetadata,
+  type ModelRegistryRegistrationRecord,
+  type CanonicalizedModelRecord,
+  type ModelRegistryProtocol
+} from '@/registry-protocol'
