@@ -1,284 +1,538 @@
-import { createHash, randomUUID } from 'node:crypto'
+// Canonical fail-closed ActionGate, explicit AgencyThresholdPolicy, and
+// verifiable ActionReceipt contract shared across QVAC plugins.
+// The canonical JSON + SHA-256 receipt format is byte-for-byte compatible
+// with `verifyActionReceipt` in `@qvac/inference/action-gate`.
 
-export type PluginId = 'openclaw' | 'opencode'
+import { createHash, timingSafeEqual } from 'node:crypto'
 
-export type ActionGateVerdict = 'ALLOWED' | 'REJECTED_POLICY' | 'REJECTED_INDETERMINATE'
+export type AgencyLevel = 0 | 1 | 2 | 3 | 4
 
-export type ActionGateOutcome = 'ok' | 'error' | 'blocked'
+export const AGENCY_LEVEL = {
+  OBSERVE: 0,
+  INFER: 1,
+  ACT: 2,
+  MUTATE: 3,
+  PRIVILEGED: 4
+} as const satisfies Record<string, AgencyLevel>
 
-export interface PluginActionRequest {
-  readonly plugin: PluginId
+export type ActionGateReason =
+  | 'ALLOWED'
+  | 'AGENCY_THRESHOLD_EXCEEDED'
+  | 'INVALID_CONTEXT'
+  | 'INVALID_POLICY'
+  | 'UNKNOWN_ACTION'
+  | 'GATE_ERROR'
+
+const VALID_REASONS: ReadonlySet<string> = new Set<ActionGateReason>([
+  'ALLOWED',
+  'AGENCY_THRESHOLD_EXCEEDED',
+  'INVALID_CONTEXT',
+  'INVALID_POLICY',
+  'UNKNOWN_ACTION',
+  'GATE_ERROR'
+])
+
+export interface ActionContext {
   readonly action: string
-  readonly target?: string | undefined
-  readonly inputHash: string
+  readonly origin: string
+  readonly actorId: string
+  readonly agencyLevel?: number | undefined
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
   readonly metadata?: Readonly<Record<string, unknown>> | undefined
 }
 
-export interface PluginActionDecision {
-  readonly verdict: ActionGateVerdict
-  readonly reason?: string | undefined
-  readonly policyId?: string | undefined
+export interface AgencyThresholdPolicy {
+  readonly policyId: string
+  readonly maxAgencyLevel: number
+  readonly operationLevels: Readonly<Record<string, number>>
+  readonly defaultUnknownActionLevel?: number | undefined
+  readonly requireValidContext?: boolean | undefined
 }
 
-export interface PluginActionReceipt {
-  readonly receiptVersion: '1'
+export interface ActionReceipt {
+  readonly version: '1'
   readonly receiptId: string
-  readonly plugin: PluginId
+  readonly issuedAt: string
+  readonly policyId: string
+  readonly decision: 'allow' | 'deny'
+  readonly reason: ActionGateReason
   readonly action: string
-  readonly target?: string | undefined
-  readonly verdict: ActionGateVerdict
-  readonly outcome: ActionGateOutcome
-  readonly inputHash: string
-  readonly outputHash?: string | undefined
-  readonly policyId?: string | undefined
-  readonly reason?: string | undefined
-  readonly timestamp: string
-  readonly durationMs: number
+  readonly origin: string
+  readonly actorId: string
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly agencyLevel: number
+  readonly maxAgencyLevel: number
+  readonly contextDigest: string
   readonly receiptHash: string
 }
 
-export type PluginActionReceiptSink = (receipt: PluginActionReceipt) => void
-
-export type PluginActionEvaluator = (
-  request: PluginActionRequest
-) => PluginActionDecision | Promise<PluginActionDecision>
-
-export interface PluginActionGateOptions {
-  readonly plugin: PluginId
-  readonly evaluate?: PluginActionEvaluator | undefined
-  readonly onReceipt?: PluginActionReceiptSink | undefined
-  readonly now?: (() => number) | undefined
+export interface GateDecision {
+  readonly allowed: boolean
+  readonly reason: ActionGateReason
+  readonly receipt: ActionReceipt
 }
 
-export interface PluginActionExecutionResult<T> {
+export type ActionReceiptSink = (receipt: ActionReceipt) => void
+
+export interface ActionGateProtocol {
+  readonly policy: AgencyThresholdPolicy
+  evaluate(context: ActionContext): GateDecision
+  verifyReceipt(receipt: ActionReceipt): boolean
+}
+
+export interface ActionGateExecutionResult<T> {
   readonly result: T
-  readonly receipt: PluginActionReceipt
+  readonly receipt: ActionReceipt
 }
 
-export interface PluginActionGate {
-  readonly plugin: PluginId
-  evaluate(request: PluginActionRequest): Promise<PluginActionDecision>
+export interface ActionGate extends ActionGateProtocol {
   execute<T>(
-    request: PluginActionRequest,
+    context: ActionContext,
     invoke: () => Promise<T> | T
-  ): Promise<PluginActionExecutionResult<T>>
-  getReceipts(): readonly PluginActionReceipt[]
+  ): Promise<ActionGateExecutionResult<T>>
+  getReceipts(): readonly ActionReceipt[]
 }
 
-const VALID_VERDICTS: ReadonlySet<string> = new Set<ActionGateVerdict>([
-  'ALLOWED',
-  'REJECTED_POLICY',
-  'REJECTED_INDETERMINATE'
-])
-
-export class PluginActionGateDeniedError extends Error {
-  readonly verdict: Exclude<ActionGateVerdict, 'ALLOWED'>
-  readonly receipt: PluginActionReceipt
-  readonly policyId: string | undefined
-  readonly reason: string | undefined
-
-  constructor(receipt: PluginActionReceipt) {
-    const verdict = receipt.verdict === 'ALLOWED' ? 'REJECTED_INDETERMINATE' : receipt.verdict
-    const detail = receipt.reason ? `: ${receipt.reason}` : ''
-    super(
-      `FAIL_CLOSED: ActionGate denied ${receipt.plugin}/${receipt.action} (${verdict})${detail}`
-    )
-    this.name = 'PluginActionGateDeniedError'
-    this.verdict = verdict
-    this.receipt = receipt
-    this.policyId = receipt.policyId
-    this.reason = receipt.reason
-  }
+export interface ActionGateOptions {
+  readonly onReceipt?: ActionReceiptSink | undefined
 }
 
-function canonicalize(value: unknown, seen: WeakSet<object>): unknown {
-  if (value === null || value === undefined) return null
-  if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
-    return value
-  }
-  if (typeof value === 'bigint') return value.toString()
-  if (Buffer.isBuffer(value)) {
-    return { __type: 'Buffer', base64: value.toString('base64') }
-  }
-  if (value instanceof Uint8Array) {
-    return { __type: 'Uint8Array', base64: Buffer.from(value).toString('base64') }
-  }
-  if (value instanceof Date) return value.toISOString()
-  if (typeof value !== 'object') return String(value)
-  if (seen.has(value)) return '[Circular]'
-  seen.add(value)
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalize(item, seen))
-  }
-  const sorted: Record<string, unknown> = {}
+const HEX_64 = /^[0-9a-f]{64}$/
+let receiptCounter = 0
+
+function normalizeForCanonicalJson(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map((item) => normalizeForCanonicalJson(item))
   const record = value as Record<string, unknown>
+  const sorted: Record<string, unknown> = {}
   for (const key of Object.keys(record).sort()) {
     const entry = record[key]
-    if (entry !== undefined) sorted[key] = canonicalize(entry, seen)
+    if (entry !== undefined) sorted[key] = normalizeForCanonicalJson(entry)
   }
   return sorted
 }
 
-export function hashActionPayload(payload: unknown): string {
-  const hash = createHash('sha256')
-  if (Buffer.isBuffer(payload) || payload instanceof Uint8Array) {
-    hash.update(payload)
-    return hash.digest('hex')
-  }
-  const encoded = JSON.stringify(canonicalize(payload, new WeakSet())) ?? 'null'
-  hash.update(encoded, 'utf8')
-  return hash.digest('hex')
+export function canonicalStringify(value: unknown): string {
+  return JSON.stringify(normalizeForCanonicalJson(value))
 }
 
-export type PluginActionReceiptBody = Omit<PluginActionReceipt, 'receiptHash'>
+function sha256Hex(payload: string): string {
+  return createHash('sha256').update(payload, 'utf8').digest('hex')
+}
 
-export function computePluginActionReceiptHash(receipt: PluginActionReceiptBody): string {
-  return hashActionPayload({
-    receiptVersion: receipt.receiptVersion,
-    receiptId: receipt.receiptId,
-    plugin: receipt.plugin,
-    action: receipt.action,
-    target: receipt.target ?? null,
-    verdict: receipt.verdict,
-    outcome: receipt.outcome,
-    inputHash: receipt.inputHash,
-    outputHash: receipt.outputHash ?? null,
-    policyId: receipt.policyId ?? null,
-    reason: receipt.reason ?? null,
-    timestamp: receipt.timestamp,
-    durationMs: receipt.durationMs
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function isValidLevel(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function isValidPolicy(policy: unknown): policy is AgencyThresholdPolicy {
+  if (policy === null || typeof policy !== 'object') return false
+  const candidate = policy as Partial<AgencyThresholdPolicy>
+  if (!isNonEmptyString(candidate.policyId)) return false
+  if (!isValidLevel(candidate.maxAgencyLevel)) return false
+  if (candidate.operationLevels === null || typeof candidate.operationLevels !== 'object') {
+    return false
+  }
+  return true
+}
+
+export function computeContextDigest(context: {
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly agencyLevel: number
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined
+}): string {
+  return sha256Hex(
+    canonicalStringify({
+      action: context.action,
+      origin: context.origin,
+      actorId: context.actorId,
+      sessionId: context.sessionId,
+      requestId: context.requestId,
+      agencyLevel: context.agencyLevel,
+      metadata: context.metadata
+    })
+  )
+}
+
+export function computeReceiptHash(receipt: Omit<ActionReceipt, 'receiptHash'>): string {
+  return sha256Hex(
+    canonicalStringify({
+      version: receipt.version,
+      receiptId: receipt.receiptId,
+      issuedAt: receipt.issuedAt,
+      policyId: receipt.policyId,
+      decision: receipt.decision,
+      reason: receipt.reason,
+      action: receipt.action,
+      origin: receipt.origin,
+      actorId: receipt.actorId,
+      sessionId: receipt.sessionId,
+      requestId: receipt.requestId,
+      agencyLevel: receipt.agencyLevel,
+      maxAgencyLevel: receipt.maxAgencyLevel,
+      contextDigest: receipt.contextDigest
+    })
+  )
+}
+
+export function createActionReceipt(params: {
+  readonly policyId: string
+  readonly decision: 'allow' | 'deny'
+  readonly reason: ActionGateReason
+  readonly action: string
+  readonly origin: string
+  readonly actorId: string
+  readonly sessionId?: string | undefined
+  readonly requestId?: string | undefined
+  readonly agencyLevel: number
+  readonly maxAgencyLevel: number
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined
+}): ActionReceipt {
+  const safeAgencyLevel = isValidLevel(params.agencyLevel)
+    ? params.agencyLevel
+    : AGENCY_LEVEL.PRIVILEGED
+  const safeMaxAgencyLevel = isValidLevel(params.maxAgencyLevel) ? params.maxAgencyLevel : 0
+  const safePolicyId = isNonEmptyString(params.policyId) ? params.policyId : 'invalid-policy'
+  const safeAction = isNonEmptyString(params.action) ? params.action : 'invalid-action'
+  const safeOrigin = isNonEmptyString(params.origin) ? params.origin : 'invalid-origin'
+  const safeActorId = isNonEmptyString(params.actorId) ? params.actorId : 'invalid-actor'
+
+  const contextDigest = computeContextDigest({
+    action: safeAction,
+    origin: safeOrigin,
+    actorId: safeActorId,
+    sessionId: params.sessionId,
+    requestId: params.requestId,
+    agencyLevel: safeAgencyLevel,
+    metadata: params.metadata
+  })
+
+  receiptCounter += 1
+  const base: Omit<ActionReceipt, 'receiptHash'> = {
+    version: '1',
+    receiptId: `rcpt_${Date.now().toString(36)}_${receiptCounter.toString(36)}_${contextDigest.slice(0, 12)}`,
+    issuedAt: new Date().toISOString(),
+    policyId: safePolicyId,
+    decision: params.decision,
+    reason: params.reason,
+    action: safeAction,
+    origin: safeOrigin,
+    actorId: safeActorId,
+    ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+    ...(params.requestId !== undefined ? { requestId: params.requestId } : {}),
+    agencyLevel: safeAgencyLevel,
+    maxAgencyLevel: safeMaxAgencyLevel,
+    contextDigest
+  }
+
+  return Object.freeze({
+    ...base,
+    receiptHash: computeReceiptHash(base)
   })
 }
 
-function formatErrorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message
-  return String(err)
+export function verifyActionReceipt(receipt: unknown): receipt is ActionReceipt {
+  if (receipt === null || typeof receipt !== 'object') return false
+  const candidate = receipt as Partial<ActionReceipt>
+  if (candidate.version !== '1') return false
+  if (!isNonEmptyString(candidate.receiptId)) return false
+  if (!isNonEmptyString(candidate.issuedAt) || Number.isNaN(Date.parse(candidate.issuedAt))) {
+    return false
+  }
+  if (!isNonEmptyString(candidate.policyId)) return false
+  if (candidate.decision !== 'allow' && candidate.decision !== 'deny') return false
+  if (typeof candidate.reason !== 'string' || !VALID_REASONS.has(candidate.reason)) return false
+  if (!isNonEmptyString(candidate.action)) return false
+  if (!isNonEmptyString(candidate.origin)) return false
+  if (!isNonEmptyString(candidate.actorId)) return false
+  if (!isValidLevel(candidate.agencyLevel)) return false
+  if (!isValidLevel(candidate.maxAgencyLevel)) return false
+  if (typeof candidate.contextDigest !== 'string' || !HEX_64.test(candidate.contextDigest)) {
+    return false
+  }
+  if (typeof candidate.receiptHash !== 'string' || !HEX_64.test(candidate.receiptHash)) {
+    return false
+  }
+  if (candidate.decision === 'allow') {
+    if (candidate.reason !== 'ALLOWED' || candidate.agencyLevel > candidate.maxAgencyLevel) {
+      return false
+    }
+  } else if (candidate.reason === 'ALLOWED') {
+    return false
+  }
+
+  const expectedHash = computeReceiptHash({
+    version: candidate.version,
+    receiptId: candidate.receiptId,
+    issuedAt: candidate.issuedAt,
+    policyId: candidate.policyId,
+    decision: candidate.decision,
+    reason: candidate.reason,
+    action: candidate.action,
+    origin: candidate.origin,
+    actorId: candidate.actorId,
+    ...(candidate.sessionId !== undefined ? { sessionId: candidate.sessionId } : {}),
+    ...(candidate.requestId !== undefined ? { requestId: candidate.requestId } : {}),
+    agencyLevel: candidate.agencyLevel,
+    maxAgencyLevel: candidate.maxAgencyLevel,
+    contextDigest: candidate.contextDigest
+  })
+
+  return timingSafeEqual(
+    Buffer.from(candidate.receiptHash, 'utf8'),
+    Buffer.from(expectedHash, 'utf8')
+  )
 }
 
-function buildReceipt(body: PluginActionReceiptBody): PluginActionReceipt {
-  return {
-    ...body,
-    receiptHash: computePluginActionReceiptHash(body)
+export class ActionGateDeniedError extends Error {
+  readonly code = 'ACTION_GATE_DENIED'
+  readonly decision: GateDecision
+  readonly receipt: ActionReceipt
+  readonly reason: ActionGateReason
+  readonly policyId: string
+
+  constructor(decision: GateDecision, message?: string) {
+    const defaultMessage =
+      `FAIL_CLOSED: Action "${decision.receipt.action}" denied by ActionGate (${decision.reason}): ` +
+      `agencyLevel=${decision.receipt.agencyLevel} maxAgencyLevel=${decision.receipt.maxAgencyLevel} ` +
+      `receipt=${decision.receipt.receiptId}`
+    super(message ?? defaultMessage)
+    this.name = 'ActionGateDeniedError'
+    this.decision = decision
+    this.receipt = decision.receipt
+    this.reason = decision.reason
+    this.policyId = decision.receipt.policyId
   }
 }
 
-export function createPluginActionGate(options: PluginActionGateOptions): PluginActionGate {
-  const now = options.now ?? Date.now
-  const receipts: PluginActionReceipt[] = []
+export function enforceActionGate(
+  gate: ActionGateProtocol,
+  context: ActionContext,
+  onReceipt?: ActionReceiptSink
+): GateDecision {
+  const fallbackPolicyId = isValidPolicy(gate?.policy) ? gate.policy.policyId : 'invalid-policy'
+  const fallbackMaxLevel = isValidPolicy(gate?.policy) ? gate.policy.maxAgencyLevel : 0
 
-  function record(receipt: PluginActionReceipt): void {
+  let decision: GateDecision
+  try {
+    const evaluated = gate.evaluate(context)
+    const valid =
+      evaluated !== null &&
+      typeof evaluated === 'object' &&
+      verifyActionReceipt(evaluated.receipt) &&
+      gate.verifyReceipt(evaluated.receipt) &&
+      evaluated.allowed === (evaluated.receipt.decision === 'allow')
+    decision = valid
+      ? evaluated
+      : Object.freeze({
+          allowed: false,
+          reason: 'GATE_ERROR' as const,
+          receipt: createActionReceipt({
+            policyId: fallbackPolicyId,
+            decision: 'deny',
+            reason: 'GATE_ERROR',
+            action: isNonEmptyString(context?.action) ? context.action : 'unknown',
+            origin: isNonEmptyString(context?.origin) ? context.origin : 'unknown',
+            actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'unknown',
+            agencyLevel: AGENCY_LEVEL.PRIVILEGED,
+            maxAgencyLevel: fallbackMaxLevel
+          })
+        })
+  } catch {
+    decision = Object.freeze({
+      allowed: false,
+      reason: 'GATE_ERROR' as const,
+      receipt: createActionReceipt({
+        policyId: fallbackPolicyId,
+        decision: 'deny',
+        reason: 'GATE_ERROR',
+        action: isNonEmptyString(context?.action) ? context.action : 'unknown',
+        origin: isNonEmptyString(context?.origin) ? context.origin : 'unknown',
+        actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'unknown',
+        agencyLevel: AGENCY_LEVEL.PRIVILEGED,
+        maxAgencyLevel: fallbackMaxLevel
+      })
+    })
+  }
+
+  onReceipt?.(decision.receipt)
+  return decision
+}
+
+export async function executeWithActionGate<T>(
+  gate: ActionGateProtocol,
+  context: ActionContext,
+  invoke: () => Promise<T> | T,
+  onReceipt?: ActionReceiptSink
+): Promise<ActionGateExecutionResult<T>> {
+  const decision = enforceActionGate(gate, context, onReceipt)
+  if (!decision.allowed) {
+    throw new ActionGateDeniedError(decision)
+  }
+  const result = await invoke()
+  return { result, receipt: decision.receipt }
+}
+
+export function createActionGate(
+  policy: AgencyThresholdPolicy,
+  options: ActionGateOptions = {}
+): ActionGate {
+  const validPolicy = isValidPolicy(policy)
+  const frozenPolicy: AgencyThresholdPolicy = validPolicy
+    ? Object.freeze({ ...policy, operationLevels: Object.freeze({ ...policy.operationLevels }) })
+    : policy
+
+  const receipts: ActionReceipt[] = []
+
+  function record(receipt: ActionReceipt): void {
     receipts.push(receipt)
     options.onReceipt?.(receipt)
   }
 
-  async function evaluate(request: PluginActionRequest): Promise<PluginActionDecision> {
-    if (request.plugin !== options.plugin) {
-      return {
-        verdict: 'REJECTED_POLICY',
-        policyId: 'plugin-boundary',
-        reason: `FAIL_CLOSED: plugin mismatch (expected ${options.plugin}, got ${request.plugin})`
-      }
+  function deny(
+    reason: ActionGateReason,
+    fields: {
+      readonly action: string
+      readonly origin: string
+      readonly actorId: string
+      readonly sessionId?: string | undefined
+      readonly requestId?: string | undefined
+      readonly agencyLevel: number
+      readonly maxAgencyLevel: number
+      readonly metadata?: Readonly<Record<string, unknown>> | undefined
     }
-    if (options.evaluate === undefined) {
-      return { verdict: 'ALLOWED', policyId: 'default-allow' }
-    }
+  ): GateDecision {
+    const receipt = createActionReceipt({
+      policyId: validPolicy ? frozenPolicy.policyId : 'invalid-policy',
+      decision: 'deny',
+      reason,
+      ...fields
+    })
+    record(receipt)
+    return Object.freeze({ allowed: false, reason, receipt })
+  }
+
+  function evaluate(context: ActionContext): GateDecision {
     try {
-      const decision = await options.evaluate(request)
+      if (!validPolicy) {
+        return deny('INVALID_POLICY', {
+          action: isNonEmptyString(context?.action) ? context.action : 'unknown',
+          origin: isNonEmptyString(context?.origin) ? context.origin : 'unknown',
+          actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'unknown',
+          agencyLevel: AGENCY_LEVEL.PRIVILEGED,
+          maxAgencyLevel: 0
+        })
+      }
+
       if (
-        decision === null ||
-        typeof decision !== 'object' ||
-        typeof decision.verdict !== 'string' ||
-        !VALID_VERDICTS.has(decision.verdict)
+        context === null ||
+        typeof context !== 'object' ||
+        !isNonEmptyString(context.action) ||
+        !isNonEmptyString(context.origin) ||
+        !isNonEmptyString(context.actorId) ||
+        (context.agencyLevel !== undefined && !isValidLevel(context.agencyLevel))
       ) {
-        return {
-          verdict: 'REJECTED_INDETERMINATE',
-          policyId: 'fail-closed',
-          reason: 'FAIL_CLOSED: evaluator returned an invalid decision'
-        }
+        return deny('INVALID_CONTEXT', {
+          action: isNonEmptyString(context?.action) ? context.action : 'invalid-action',
+          origin: isNonEmptyString(context?.origin) ? context.origin : 'invalid-origin',
+          actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'invalid-actor',
+          sessionId: context?.sessionId,
+          requestId: context?.requestId,
+          agencyLevel: isValidLevel(context?.agencyLevel)
+            ? context.agencyLevel
+            : AGENCY_LEVEL.PRIVILEGED,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context?.metadata
+        })
       }
-      return decision
-    } catch (err) {
-      return {
-        verdict: 'REJECTED_INDETERMINATE',
-        policyId: 'fail-closed',
-        reason: `FAIL_CLOSED: evaluator error (${formatErrorMessage(err)})`
+
+      const mapped = Object.prototype.hasOwnProperty.call(
+        frozenPolicy.operationLevels,
+        context.action
+      )
+        ? frozenPolicy.operationLevels[context.action]
+        : undefined
+      const fallback = isValidLevel(frozenPolicy.defaultUnknownActionLevel)
+        ? frozenPolicy.defaultUnknownActionLevel
+        : AGENCY_LEVEL.PRIVILEGED
+
+      if (
+        mapped === undefined &&
+        context.agencyLevel === undefined &&
+        fallback > frozenPolicy.maxAgencyLevel
+      ) {
+        return deny('UNKNOWN_ACTION', {
+          action: context.action,
+          origin: context.origin,
+          actorId: context.actorId,
+          sessionId: context.sessionId,
+          requestId: context.requestId,
+          agencyLevel: fallback,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context.metadata
+        })
       }
+
+      const baseline = mapped ?? fallback
+      const effectiveLevel =
+        context.agencyLevel !== undefined ? Math.max(baseline, context.agencyLevel) : baseline
+
+      if (!isValidLevel(effectiveLevel) || effectiveLevel > frozenPolicy.maxAgencyLevel) {
+        return deny('AGENCY_THRESHOLD_EXCEEDED', {
+          action: context.action,
+          origin: context.origin,
+          actorId: context.actorId,
+          sessionId: context.sessionId,
+          requestId: context.requestId,
+          agencyLevel: isValidLevel(effectiveLevel) ? effectiveLevel : AGENCY_LEVEL.PRIVILEGED,
+          maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+          metadata: context.metadata
+        })
+      }
+
+      const receipt = createActionReceipt({
+        policyId: frozenPolicy.policyId,
+        decision: 'allow',
+        reason: 'ALLOWED',
+        action: context.action,
+        origin: context.origin,
+        actorId: context.actorId,
+        sessionId: context.sessionId,
+        requestId: context.requestId,
+        agencyLevel: effectiveLevel,
+        maxAgencyLevel: frozenPolicy.maxAgencyLevel,
+        metadata: context.metadata
+      })
+      record(receipt)
+      return Object.freeze({ allowed: true, reason: 'ALLOWED', receipt })
+    } catch {
+      return deny('GATE_ERROR', {
+        action: isNonEmptyString(context?.action) ? context.action : 'error',
+        origin: isNonEmptyString(context?.origin) ? context.origin : 'error',
+        actorId: isNonEmptyString(context?.actorId) ? context.actorId : 'error',
+        agencyLevel: AGENCY_LEVEL.PRIVILEGED,
+        maxAgencyLevel: validPolicy ? frozenPolicy.maxAgencyLevel : 0
+      })
     }
   }
 
-  async function execute<T>(
-    request: PluginActionRequest,
-    invoke: () => Promise<T> | T
-  ): Promise<PluginActionExecutionResult<T>> {
-    const startedAt = now()
-    const receiptId = randomUUID()
-    const decision = await evaluate(request)
-
-    if (decision.verdict !== 'ALLOWED') {
-      const finishedAt = now()
-      const receipt = buildReceipt({
-        receiptVersion: '1',
-        receiptId,
-        plugin: request.plugin,
-        action: request.action,
-        ...(request.target !== undefined ? { target: request.target } : {}),
-        verdict: decision.verdict,
-        outcome: 'blocked',
-        inputHash: request.inputHash,
-        ...(decision.policyId !== undefined ? { policyId: decision.policyId } : {}),
-        ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
-        timestamp: new Date(finishedAt).toISOString(),
-        durationMs: Math.max(0, finishedAt - startedAt)
-      })
-      record(receipt)
-      throw new PluginActionGateDeniedError(receipt)
-    }
-
-    try {
-      const result = await invoke()
-      const finishedAt = now()
-      const receipt = buildReceipt({
-        receiptVersion: '1',
-        receiptId,
-        plugin: request.plugin,
-        action: request.action,
-        ...(request.target !== undefined ? { target: request.target } : {}),
-        verdict: 'ALLOWED',
-        outcome: 'ok',
-        inputHash: request.inputHash,
-        outputHash: hashActionPayload(result),
-        ...(decision.policyId !== undefined ? { policyId: decision.policyId } : {}),
-        ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
-        timestamp: new Date(finishedAt).toISOString(),
-        durationMs: Math.max(0, finishedAt - startedAt)
-      })
-      record(receipt)
-      return { result, receipt }
-    } catch (err) {
-      const finishedAt = now()
-      const receipt = buildReceipt({
-        receiptVersion: '1',
-        receiptId,
-        plugin: request.plugin,
-        action: request.action,
-        ...(request.target !== undefined ? { target: request.target } : {}),
-        verdict: 'ALLOWED',
-        outcome: 'error',
-        inputHash: request.inputHash,
-        ...(decision.policyId !== undefined ? { policyId: decision.policyId } : {}),
-        reason: formatErrorMessage(err),
-        timestamp: new Date(finishedAt).toISOString(),
-        durationMs: Math.max(0, finishedAt - startedAt)
-      })
-      record(receipt)
-      throw err
-    }
-  }
-
-  return {
-    plugin: options.plugin,
+  const gate: ActionGate = Object.freeze({
+    policy: frozenPolicy,
     evaluate,
-    execute,
+    verifyReceipt: verifyActionReceipt,
+    execute: <T>(context: ActionContext, invoke: () => Promise<T> | T) =>
+      executeWithActionGate(gate, context, invoke),
     getReceipts: () => [...receipts]
-  }
+  })
+
+  return gate
 }

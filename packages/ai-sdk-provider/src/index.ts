@@ -31,22 +31,27 @@ export { allModels } from './models/constants.js'
 export * as models from './models/index.js'
 
 export {
-  PluginActionGateDeniedError,
-  computePluginActionReceiptHash,
-  createPluginActionGate,
-  hashActionPayload
+  AGENCY_LEVEL,
+  ActionGateDeniedError,
+  canonicalStringify,
+  computeContextDigest,
+  computeReceiptHash,
+  createActionGate,
+  createActionReceipt,
+  enforceActionGate,
+  executeWithActionGate,
+  verifyActionReceipt
 } from './action-gate.js'
 export type {
-  ActionGateOutcome,
-  ActionGateVerdict,
-  PluginActionDecision,
-  PluginActionEvaluator,
-  PluginActionExecutionResult,
-  PluginActionGate,
-  PluginActionGateOptions,
-  PluginActionReceipt,
-  PluginActionReceiptBody,
-  PluginActionReceiptSink,
-  PluginActionRequest,
-  PluginId
+  ActionContext,
+  ActionGate,
+  ActionGateExecutionResult,
+  ActionGateOptions,
+  ActionGateProtocol,
+  ActionGateReason,
+  ActionReceipt,
+  ActionReceiptSink,
+  AgencyLevel,
+  AgencyThresholdPolicy,
+  GateDecision
 } from './action-gate.js'

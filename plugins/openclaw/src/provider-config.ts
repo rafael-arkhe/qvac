@@ -13,9 +13,19 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
 import {
-  createPluginActionGate,
-  hashActionPayload,
-  type PluginActionGate
+  ActionGateDeniedError,
+  createActionGate,
+  enforceActionGate,
+  executeWithActionGate,
+  verifyActionReceipt,
+  type ActionContext,
+  type ActionGate,
+  type ActionGateOptions,
+  type ActionGateProtocol,
+  type ActionGateReason,
+  type ActionReceipt,
+  type AgencyThresholdPolicy,
+  type GateDecision
 } from '@qvac/ai-sdk-provider/action-gate'
 import {
   qvacCatalog as sharedQvacCatalog,
@@ -48,6 +58,7 @@ export interface ResolvedOptions {
   readonly tools: boolean
   readonly readyTimeoutMs: number
   readonly timeoutSeconds: number
+  readonly maxAgencyLevel: number
 }
 
 export type RawOptions = Partial<Record<keyof ResolvedOptions | 'apiKey', unknown>>
@@ -130,9 +141,54 @@ export interface QvacApiKeyRef {
   readonly id: 'value'
 }
 
+export type {
+  ActionContext,
+  ActionGate,
+  ActionGateOptions,
+  ActionGateProtocol,
+  ActionGateReason,
+  ActionReceipt,
+  AgencyThresholdPolicy,
+  GateDecision
+}
+
+export interface OpenClawRuntimeAuthGateOptions {
+  readonly actionContext?: Partial<ActionContext> | undefined
+  readonly actionGate?: ActionGateProtocol | undefined
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+}
+
 export interface QvacPreparedRuntimeAuth {
   readonly apiKey: string
   readonly baseUrl: string
+  readonly actionReceipt: ActionReceipt
+}
+
+export const DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = Object.freeze({
+  policyId: 'qvac.openclaw.action-gate.v1',
+  maxAgencyLevel: 2,
+  operationLevels: Object.freeze({
+    'openclaw.catalog.list': 0,
+    'openclaw.catalog.staticList': 0,
+    'openclaw.auth.setup': 1,
+    'openclaw.auth.setupNonInteractive': 1,
+    'openclaw.prepareRuntimeAuth': 1,
+    'openclaw.prepareRuntimeAuth.tools': 2,
+    'openclaw.ensureQvacServe': 1,
+    'openclaw.ensureQvacServe.tools': 2
+  }),
+  defaultUnknownActionLevel: 4,
+  requireValidContext: true
+})
+
+export const verifyOpenClawActionReceipt = verifyActionReceipt
+export const OpenClawActionGateError = ActionGateDeniedError
+
+export function createOpenClawActionGate(
+  policy: AgencyThresholdPolicy = DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY,
+  options?: ActionGateOptions
+): ActionGate {
+  return createActionGate(policy, options)
 }
 
 export interface QvacProviderRegistration {
@@ -231,7 +287,8 @@ export const DEFAULT_OPTIONS: ResolvedOptions = {
   reasoningBudget: -1,
   tools: true,
   readyTimeoutMs: 180_000,
-  timeoutSeconds: 300
+  timeoutSeconds: 300,
+  maxAgencyLevel: 2
 }
 
 const ZERO_COST: OpenClawCost = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
@@ -456,7 +513,11 @@ function resolveOptionsWithApiKey(raw: RawOptions): {
       timeoutSeconds:
         raw.timeoutSeconds === undefined
           ? DEFAULT_OPTIONS.timeoutSeconds
-          : coerceNumber('timeoutSeconds', raw.timeoutSeconds)
+          : coerceNumber('timeoutSeconds', raw.timeoutSeconds),
+      maxAgencyLevel:
+        raw.maxAgencyLevel === undefined
+          ? DEFAULT_OPTIONS.maxAgencyLevel
+          : coerceNumber('maxAgencyLevel', raw.maxAgencyLevel)
     }
   }
 }
@@ -519,41 +580,65 @@ function assertNoLegacyLocalService(config: OpenClawConfigLike | undefined): voi
 export async function prepareQvacRuntimeAuth(
   config: OpenClawConfigLike | undefined,
   rawOptions: RawOptions,
-  actionGate: PluginActionGate = createPluginActionGate({ plugin: 'openclaw' })
+  gateOptions?: OpenClawRuntimeAuthGateOptions
 ): Promise<QvacPreparedRuntimeAuth> {
-  const { result } = await actionGate.execute(
-    {
-      plugin: 'openclaw',
-      action: 'runtime.prepareAuth',
-      target: 'qvac',
-      inputHash: hashActionPayload({
-        hasConfig: config !== undefined,
-        model: rawOptions.model ?? null,
-        host: rawOptions.host ?? null,
-        port: rawOptions.port ?? null,
-        qvacCommand: rawOptions.qvacCommand ?? null
-      })
-    },
-    async () => {
-      assertNoLegacyLocalService(config)
-      const options = prepareOptions(rawOptions)
-      const apiKey = loadApiKey(options.apiKeyFile)
-      const serve = await ensureQvacServe({
-        qvacCommand: options.qvacCommand,
-        apiKeyFile: options.apiKeyFile,
-        model: options.model,
-        host: options.host,
-        port: options.port,
-        cwd: options.cwd,
-        ctxSize: options.ctxSize,
-        reasoningBudget: options.reasoningBudget,
-        tools: options.tools,
-        readyTimeoutMs: options.readyTimeoutMs
-      })
-      return { apiKey, baseUrl: serve.baseUrl }
+  const previewOptions = resolveOptions(rawOptions)
+  const gate =
+    gateOptions?.actionGate ??
+    createOpenClawActionGate({
+      ...DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY,
+      maxAgencyLevel: previewOptions.maxAgencyLevel
+    })
+
+  const override = gateOptions?.actionContext
+  const hasAction =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'action')
+  const hasOrigin =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'origin')
+  const hasActorId =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'actorId')
+  const hasAgencyLevel =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'agencyLevel')
+
+  const defaultAction = previewOptions.tools
+    ? 'openclaw.prepareRuntimeAuth.tools'
+    : 'openclaw.prepareRuntimeAuth'
+  const context: ActionContext = {
+    action: (hasAction ? override.action : defaultAction) as string,
+    origin: (hasOrigin ? override.origin : 'plugin:openclaw') as string,
+    actorId: (hasActorId ? override.actorId : 'openclaw-plugin') as string,
+    ...(hasAgencyLevel ? { agencyLevel: override.agencyLevel } : {}),
+    ...(override?.sessionId !== undefined ? { sessionId: override.sessionId } : {}),
+    ...(override?.requestId !== undefined ? { requestId: override.requestId } : {}),
+    metadata: {
+      hasConfig: config !== undefined,
+      model: previewOptions.model,
+      tools: previewOptions.tools,
+      ...(override?.metadata ?? {})
     }
-  )
-  return result
+  }
+
+  const decision = enforceActionGate(gate, context, gateOptions?.onActionReceipt)
+  if (!decision.allowed) {
+    throw new OpenClawActionGateError(decision)
+  }
+
+  assertNoLegacyLocalService(config)
+  const options = prepareOptions(rawOptions)
+  const apiKey = loadApiKey(options.apiKeyFile)
+  const serve = await ensureQvacServe({
+    qvacCommand: options.qvacCommand,
+    apiKeyFile: options.apiKeyFile,
+    model: options.model,
+    host: options.host,
+    port: options.port,
+    cwd: options.cwd,
+    ctxSize: options.ctxSize,
+    reasoningBudget: options.reasoningBudget,
+    tools: options.tools,
+    readyTimeoutMs: options.readyTimeoutMs
+  })
+  return { apiKey, baseUrl: serve.baseUrl, actionReceipt: decision.receipt }
 }
 
 export function createQvacSetupResult(
@@ -625,7 +710,7 @@ export function applyQvacSetupConfig(
 export function registerQvacProvider(
   api: QvacProviderRegistration,
   rawOptions: RawOptions = {},
-  actionGate: PluginActionGate = createPluginActionGate({ plugin: 'openclaw' })
+  actionGate?: ActionGateProtocol
 ): void {
   const pluginConfig = api.pluginConfig ?? {}
   const stateDir = api.runtime?.state.resolveStateDir() ?? resolveFallbackOpenClawStateDir()
@@ -635,6 +720,13 @@ export function registerQvacProvider(
     ...pluginConfig,
     ...rawOptions
   })
+  const resolvedGate = (): ActionGateProtocol =>
+    actionGate ??
+    createOpenClawActionGate({
+      ...DEFAULT_OPENCLAW_AGENCY_THRESHOLD_POLICY,
+      maxAgencyLevel: resolveOptions(mergedOptions()).maxAgencyLevel
+    })
+
   api.registerModelCatalogProvider?.({
     provider: 'qvac',
     kinds: ['text'],
@@ -655,15 +747,13 @@ export function registerQvacProvider(
         kind: 'custom',
         run: async ({ config }) => {
           const opts = mergedOptions()
-          const { result } = await actionGate.execute(
+          const { result } = await executeWithActionGate(
+            resolvedGate(),
             {
-              plugin: 'openclaw',
-              action: 'auth.setup',
-              target: 'qvac',
-              inputHash: hashActionPayload({
-                model: opts.model ?? null,
-                hasConfig: Boolean(config)
-              })
+              action: 'openclaw.auth.setup',
+              origin: 'plugin:openclaw',
+              actorId: 'openclaw-plugin',
+              metadata: { model: opts.model ?? null, hasConfig: Boolean(config) }
             },
             () => createQvacSetupResult(config, opts)
           )
@@ -671,15 +761,13 @@ export function registerQvacProvider(
         },
         runNonInteractive: async ({ config }) => {
           const opts = mergedOptions()
-          const { result } = await actionGate.execute(
+          const { result } = await executeWithActionGate(
+            resolvedGate(),
             {
-              plugin: 'openclaw',
-              action: 'auth.setupNonInteractive',
-              target: 'qvac',
-              inputHash: hashActionPayload({
-                model: opts.model ?? null,
-                hasConfig: Boolean(config)
-              })
+              action: 'openclaw.auth.setupNonInteractive',
+              origin: 'plugin:openclaw',
+              actorId: 'openclaw-plugin',
+              metadata: { model: opts.model ?? null, hasConfig: Boolean(config) }
             },
             () => applyQvacSetupConfig(config, opts)
           )
@@ -687,17 +775,19 @@ export function registerQvacProvider(
         }
       }
     ],
-    prepareRuntimeAuth: ({ config }) => prepareQvacRuntimeAuth(config, mergedOptions(), actionGate),
+    prepareRuntimeAuth: ({ config }) =>
+      prepareQvacRuntimeAuth(config, mergedOptions(), { actionGate: resolvedGate() }),
     catalog: {
       order: 'simple',
       run: async () => {
         const opts = mergedOptions()
-        const { result } = await actionGate.execute(
+        const { result } = await executeWithActionGate(
+          resolvedGate(),
           {
-            plugin: 'openclaw',
-            action: 'catalog.list',
-            target: 'qvac',
-            inputHash: hashActionPayload({ model: opts.model ?? null })
+            action: 'openclaw.catalog.list',
+            origin: 'plugin:openclaw',
+            actorId: 'openclaw-plugin',
+            metadata: { model: opts.model ?? null }
           },
           () => ({ provider: providerConfig() })
         )
@@ -708,12 +798,13 @@ export function registerQvacProvider(
       order: 'simple',
       run: async () => {
         const opts = mergedOptions()
-        const { result } = await actionGate.execute(
+        const { result } = await executeWithActionGate(
+          resolvedGate(),
           {
-            plugin: 'openclaw',
-            action: 'catalog.staticList',
-            target: 'qvac',
-            inputHash: hashActionPayload({ model: opts.model ?? null })
+            action: 'openclaw.catalog.staticList',
+            origin: 'plugin:openclaw',
+            actorId: 'openclaw-plugin',
+            metadata: { model: opts.model ?? null }
           },
           () => ({ provider: providerConfig() })
         )

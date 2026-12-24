@@ -3,17 +3,22 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { test } from 'node:test'
 
 import {
-  PluginActionGateDeniedError,
-  computePluginActionReceiptHash,
-  createPluginActionGate,
-  type PluginActionReceipt
+  ActionGateDeniedError,
+  verifyActionReceipt,
+  type ActionGateProtocol,
+  type ActionReceipt
 } from '@qvac/ai-sdk-provider/action-gate'
 
 import type { HostLogger } from '../src/host-logger.ts'
 import { startManagedServeHost, type ManagedServeHandle } from '../src/host-runtime.ts'
 import type { ManagedServeHostConfig } from '../src/managed-serve-config.ts'
 import type { HostListening } from '../src/managed-serve-handshake.ts'
-import { startOpenAICompatibleProxy } from '../src/openai-compatible-proxy.ts'
+import {
+  DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+  createOpenCodeActionGate,
+  startOpenAICompatibleProxy,
+  verifyOpenCodeActionReceipt
+} from '../src/openai-compatible-proxy.ts'
 
 const PROXY_TOKEN = 'p'.repeat(43)
 const SERVE_KEY = 's'.repeat(43)
@@ -24,13 +29,14 @@ const quietLogger: HostLogger = {
   error: () => {}
 }
 
-function assertValidReceipt(receipt: PluginActionReceipt): void {
-  assert.equal(receipt.receiptVersion, '1')
-  assert.equal(receipt.plugin, 'opencode')
+function assertValidReceipt(receipt: ActionReceipt): void {
+  assert.equal(receipt.version, '1')
+  assert.equal(receipt.origin, 'plugin:opencode')
   assert.ok(receipt.receiptId.length > 0)
-  assert.equal(receipt.inputHash.length, 64)
-  const { receiptHash, ...body } = receipt
-  assert.equal(receiptHash, computePluginActionReceiptHash(body))
+  assert.equal(receipt.contextDigest.length, 64)
+  assert.equal(receipt.receiptHash.length, 64)
+  assert.equal(verifyActionReceipt(receipt), true)
+  assert.equal(verifyOpenCodeActionReceipt(receipt), true)
 }
 
 function startUpstreamStub(): Promise<{
@@ -84,11 +90,10 @@ function hostConfig(overrides: Partial<ManagedServeHostConfig> = {}): ManagedSer
   }
 }
 
-test('opencode proxy intercepts requests and emits a verified receipt per invocation', async () => {
+test('opencode proxy intercepts requests and emits a verified canonical receipt per invocation', async () => {
   const upstream = await startUpstreamStub()
-  const receipts: PluginActionReceipt[] = []
-  const gate = createPluginActionGate({
-    plugin: 'opencode',
+  const receipts: ActionReceipt[] = []
+  const gate = createOpenCodeActionGate(DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY, {
     onReceipt: (receipt) => receipts.push(receipt)
   })
   const proxy = await startOpenAICompatibleProxy({
@@ -123,37 +128,32 @@ test('opencode proxy intercepts requests and emits a verified receipt per invoca
     assert.equal(receipts.length, 2)
     assert.deepEqual(
       receipts.map((r) => r.action),
-      ['proxy.request', 'proxy.chatCompletions']
+      ['opencode.observe', 'opencode.chat.completions']
     )
     for (const receipt of receipts) {
       assertValidReceipt(receipt)
-      assert.equal(receipt.verdict, 'ALLOWED')
-      assert.equal(receipt.outcome, 'ok')
-      assert.ok(receipt.outputHash !== undefined && receipt.outputHash.length === 64)
+      assert.equal(receipt.decision, 'allow')
+      assert.equal(receipt.reason, 'ALLOWED')
     }
+    assert.equal(modelsRes.headers.get('x-qvac-receipt-hash'), receipts[0]?.receiptHash)
+    assert.equal(chatRes.headers.get('x-qvac-receipt-hash'), receipts[1]?.receiptHash)
   } finally {
     await proxy.close()
     await upstream.close()
   }
 })
 
-test('opencode proxy fails closed with 403 and never hits upstream when ActionGate denies', async () => {
+test('opencode proxy fails closed with 403 and never hits upstream when AgencyThreshold denies', async () => {
   const upstream = await startUpstreamStub()
-  const receipts: PluginActionReceipt[] = []
-  const gate = createPluginActionGate({
-    plugin: 'opencode',
-    evaluate: (request) => {
-      if (request.action === 'proxy.chatCompletions') {
-        return {
-          verdict: 'REJECTED_POLICY',
-          policyId: 'deny-inference',
-          reason: 'inference blocked by policy'
-        }
-      }
-      return { verdict: 'ALLOWED', policyId: 'allow-read' }
+  const receipts: ActionReceipt[] = []
+  const gate = createOpenCodeActionGate(
+    {
+      ...DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+      policyId: 'deny-inference',
+      maxAgencyLevel: 0
     },
-    onReceipt: (receipt) => receipts.push(receipt)
-  })
+    { onReceipt: (receipt) => receipts.push(receipt) }
+  )
   const proxy = await startOpenAICompatibleProxy({
     proxyToken: PROXY_TOKEN,
     getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstream.port) }),
@@ -177,33 +177,36 @@ test('opencode proxy fails closed with 403 and never hits upstream when ActionGa
     })
     assert.equal(res.status, 403)
     const body = (await res.json()) as {
-      error: { type: string; code: string; message: string }
+      error: { type: string; code: string; reason: string; receipt: ActionReceipt }
     }
     assert.equal(body.error.type, 'action_gate_denied')
-    assert.equal(body.error.code, 'REJECTED_POLICY')
+    assert.equal(body.error.code, 'action_gate_denied')
+    assert.equal(body.error.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+    assertValidReceipt(body.error.receipt)
 
     // Upstream must NEVER receive a denied invocation.
     assert.equal(upstream.hits.length, 0)
     assert.equal(receipts.length, 1)
     assertValidReceipt(receipts[0]!)
-    assert.equal(receipts[0]!.verdict, 'REJECTED_POLICY')
-    assert.equal(receipts[0]!.outcome, 'blocked')
+    assert.equal(receipts[0]!.policyId, 'deny-inference')
+    assert.equal(receipts[0]!.decision, 'deny')
+    assert.equal(receipts[0]!.reason, 'AGENCY_THRESHOLD_EXCEEDED')
   } finally {
     await proxy.close()
     await upstream.close()
   }
 })
 
-test('opencode proxy fails closed with REJECTED_INDETERMINATE when evaluator throws', async () => {
+test('opencode proxy fails closed with GATE_ERROR when custom ActionGate evaluator throws', async () => {
   const upstream = await startUpstreamStub()
-  const receipts: PluginActionReceipt[] = []
-  const gate = createPluginActionGate({
-    plugin: 'opencode',
-    evaluate: () => {
+  const receipts: ActionReceipt[] = []
+  const throwingGate: ActionGateProtocol = {
+    policy: DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+    evaluate() {
       throw new Error('policy backend unreachable')
     },
-    onReceipt: (receipt) => receipts.push(receipt)
-  })
+    verifyReceipt: verifyActionReceipt
+  }
   const proxy = await startOpenAICompatibleProxy({
     proxyToken: PROXY_TOKEN,
     getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstream.port) }),
@@ -213,7 +216,8 @@ test('opencode proxy fails closed with REJECTED_INDETERMINATE when evaluator thr
     getImageInput: () => 'off',
     upstreamTimeoutMs: 5_000,
     logger: quietLogger,
-    actionGate: gate
+    actionGate: throwingGate,
+    onActionReceipt: (receipt) => receipts.push(receipt)
   })
 
   try {
@@ -221,25 +225,27 @@ test('opencode proxy fails closed with REJECTED_INDETERMINATE when evaluator thr
       headers: { authorization: `Bearer ${PROXY_TOKEN}` }
     })
     assert.equal(res.status, 403)
-    const body = (await res.json()) as { error: { code: string } }
-    assert.equal(body.error.code, 'REJECTED_INDETERMINATE')
+    const body = (await res.json()) as {
+      error: { code: string; reason: string; receipt: ActionReceipt }
+    }
+    assert.equal(body.error.code, 'action_gate_denied')
+    assert.equal(body.error.reason, 'GATE_ERROR')
     assert.equal(upstream.hits.length, 0)
     assert.equal(receipts.length, 1)
     assertValidReceipt(receipts[0]!)
-    assert.equal(receipts[0]!.verdict, 'REJECTED_INDETERMINATE')
-    assert.equal(receipts[0]!.outcome, 'blocked')
+    assert.equal(receipts[0]!.decision, 'deny')
+    assert.equal(receipts[0]!.reason, 'GATE_ERROR')
   } finally {
     await proxy.close()
     await upstream.close()
   }
 })
 
-test('opencode host runtime propagates ActionGate to startup and proxy invocations', async () => {
+test('opencode host runtime propagates unified ActionGate to startup and proxy invocations', async () => {
   const upstream = await startUpstreamStub()
-  const receipts: PluginActionReceipt[] = []
+  const receipts: ActionReceipt[] = []
   const handshakes: HostListening[] = []
-  const gate = createPluginActionGate({
-    plugin: 'opencode',
+  const gate = createOpenCodeActionGate(DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY, {
     onReceipt: (receipt) => receipts.push(receipt)
   })
 
@@ -270,12 +276,12 @@ test('opencode host runtime propagates ActionGate to startup and proxy invocatio
 
     assert.deepEqual(
       receipts.map((r) => r.action),
-      ['host.startManagedServe', 'proxy.request']
+      ['opencode.host.startManagedServe.tools', 'opencode.observe']
     )
     for (const receipt of receipts) {
       assertValidReceipt(receipt)
-      assert.equal(receipt.verdict, 'ALLOWED')
-      assert.equal(receipt.outcome, 'ok')
+      assert.equal(receipt.decision, 'allow')
+      assert.equal(receipt.reason, 'ALLOWED')
     }
   } finally {
     await host.stop('test')
@@ -283,26 +289,20 @@ test('opencode host runtime propagates ActionGate to startup and proxy invocatio
   }
 })
 
-test('opencode host runtime blocks startManagedServe fail-closed when ActionGate denies startup', async () => {
+test('opencode host runtime blocks startManagedServe fail-closed when AgencyThreshold denies startup', async () => {
   let startCalled = false
-  const receipts: PluginActionReceipt[] = []
-  const gate = createPluginActionGate({
-    plugin: 'opencode',
-    evaluate: (request) => {
-      if (request.action === 'host.startManagedServe') {
-        return {
-          verdict: 'REJECTED_POLICY',
-          policyId: 'deny-host-start',
-          reason: 'managed serve startup denied'
-        }
-      }
-      return { verdict: 'ALLOWED' }
+  const receipts: ActionReceipt[] = []
+  const gate = createOpenCodeActionGate(
+    {
+      ...DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+      policyId: 'deny-host-start',
+      maxAgencyLevel: 1
     },
-    onReceipt: (receipt) => receipts.push(receipt)
-  })
+    { onReceipt: (receipt) => receipts.push(receipt) }
+  )
 
   const host = await startManagedServeHost({
-    config: hostConfig({ projectionModel: 'MMPROJ_TEST' }),
+    config: hostConfig({ tools: true, projectionModel: 'MMPROJ_TEST' }),
     logger: quietLogger,
     emitHandshake: () => {},
     startManagedServe: () => {
@@ -316,16 +316,19 @@ test('opencode host runtime blocks startManagedServe fail-closed when ActionGate
     await assert.rejects(
       () => host.whenManaged,
       (err: unknown) => {
-        assert.ok(err instanceof PluginActionGateDeniedError)
-        assert.equal(err.verdict, 'REJECTED_POLICY')
+        assert.ok(err instanceof ActionGateDeniedError)
+        assert.equal(err.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+        assert.equal(err.policyId, 'deny-host-start')
+        assertValidReceipt(err.receipt)
         return true
       }
     )
     assert.equal(startCalled, false)
     assert.equal(receipts.length, 1)
     assertValidReceipt(receipts[0]!)
-    assert.equal(receipts[0]!.action, 'host.startManagedServe')
-    assert.equal(receipts[0]!.outcome, 'blocked')
+    assert.equal(receipts[0]!.action, 'opencode.host.startManagedServe.tools')
+    assert.equal(receipts[0]!.decision, 'deny')
+    assert.equal(receipts[0]!.reason, 'AGENCY_THRESHOLD_EXCEEDED')
   } finally {
     await host.stop('test')
   }

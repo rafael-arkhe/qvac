@@ -57,6 +57,18 @@ import {
   PluginsNotRegisteredError,
   RequestValidationFailedError
 } from '@/errors/index'
+import {
+  AGENCY_LEVEL,
+  ActionGateDeniedError,
+  DEFAULT_AGENCY_THRESHOLD_POLICY,
+  createActionGate,
+  createActionReceipt,
+  verifyActionReceipt,
+  type ActionContext,
+  type ActionGateProtocol,
+  type ActionReceipt,
+  type GateDecision
+} from '@/action-gate'
 
 // The dispatch seam. Public operations in `api/` build a typed request and call
 // `send`/`stream`/`duplex`; this runs each against the handler registry.
@@ -76,6 +88,155 @@ let readyPromise: Promise<void> | null = null
 // The current init generation. `close()` bumps it so an init still in flight
 // does not mark readiness.
 let generation = 0
+
+const MAX_RECEIPT_HISTORY = 256
+const defaultActionGate: ActionGateProtocol = createActionGate(DEFAULT_AGENCY_THRESHOLD_POLICY)
+let activeActionGate: ActionGateProtocol = defaultActionGate
+const actionReceipts: ActionReceipt[] = []
+
+function recordActionReceipt(
+  receipt: ActionReceipt,
+  onActionReceipt?: (receipt: ActionReceipt) => void
+): void {
+  actionReceipts.push(receipt)
+  if (actionReceipts.length > MAX_RECEIPT_HISTORY) {
+    actionReceipts.splice(0, actionReceipts.length - MAX_RECEIPT_HISTORY)
+  }
+  onActionReceipt?.(receipt)
+}
+
+export function getActionGate(): ActionGateProtocol {
+  return activeActionGate
+}
+
+export function setActionGate(gate: ActionGateProtocol): void {
+  if (
+    gate === null ||
+    typeof gate !== 'object' ||
+    typeof gate.evaluate !== 'function' ||
+    typeof gate.verifyReceipt !== 'function'
+  ) {
+    throw new TypeError('ActionGate must implement ActionGateProtocol')
+  }
+  activeActionGate = gate
+}
+
+export function resetActionGate(): void {
+  activeActionGate = defaultActionGate
+}
+
+export function getLastActionReceipt(): ActionReceipt | undefined {
+  return actionReceipts[actionReceipts.length - 1]
+}
+
+export function getActionReceipts(): readonly ActionReceipt[] {
+  return [...actionReceipts]
+}
+
+export function clearActionReceipts(): void {
+  actionReceipts.length = 0
+}
+
+function buildDispatchActionContext(
+  request: Request,
+  options?: AbortableRPCOptions
+): ActionContext {
+  const tracked = request as { type: string; sessionId?: string; requestId?: string }
+  const override = options?.actionContext
+  const hasOrigin =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'origin')
+  const hasActorId =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'actorId')
+  const hasAction =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'action')
+  const hasAgencyLevel =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'agencyLevel')
+
+  const sessionId = override?.sessionId ?? tracked.sessionId
+  const requestId = override?.requestId ?? tracked.requestId
+
+  return {
+    action: (hasAction ? override.action : tracked.type) as string,
+    origin: (hasOrigin ? override.origin : 'qvac:dispatch') as string,
+    actorId: (hasActorId ? override.actorId : (sessionId ?? 'owner')) as string,
+    ...(hasAgencyLevel ? { agencyLevel: override.agencyLevel } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(override?.metadata !== undefined ? { metadata: override.metadata } : {})
+  }
+}
+
+function failClosedGateDecision(
+  context: ActionContext,
+  policyId: string,
+  maxAgencyLevel: number
+): GateDecision {
+  const receipt = createActionReceipt({
+    policyId,
+    decision: 'deny',
+    reason: 'GATE_ERROR',
+    action: typeof context.action === 'string' && context.action ? context.action : 'unknown',
+    origin: typeof context.origin === 'string' && context.origin ? context.origin : 'qvac:dispatch',
+    actorId: typeof context.actorId === 'string' && context.actorId ? context.actorId : 'unknown',
+    sessionId: context.sessionId,
+    requestId: context.requestId,
+    agencyLevel:
+      typeof context.agencyLevel === 'number' &&
+      Number.isFinite(context.agencyLevel) &&
+      context.agencyLevel >= 0
+        ? context.agencyLevel
+        : AGENCY_LEVEL.PRIVILEGED,
+    maxAgencyLevel,
+    metadata: context.metadata
+  })
+  return Object.freeze({ allowed: false, reason: 'GATE_ERROR', receipt })
+}
+
+function enforceDispatchActionGate(request: Request, options?: AbortableRPCOptions): ActionReceipt {
+  const gate = options?.actionGate ?? activeActionGate
+  const context = buildDispatchActionContext(request, options)
+  const fallbackPolicyId =
+    typeof gate?.policy?.policyId === 'string' && gate.policy.policyId
+      ? gate.policy.policyId
+      : DEFAULT_AGENCY_THRESHOLD_POLICY.policyId
+  const fallbackMaxLevel =
+    typeof gate?.policy?.maxAgencyLevel === 'number' &&
+    Number.isFinite(gate.policy.maxAgencyLevel) &&
+    gate.policy.maxAgencyLevel >= 0
+      ? gate.policy.maxAgencyLevel
+      : 0
+
+  let decision: GateDecision
+  try {
+    if (
+      gate === null ||
+      typeof gate !== 'object' ||
+      typeof gate.evaluate !== 'function' ||
+      typeof gate.verifyReceipt !== 'function'
+    ) {
+      decision = failClosedGateDecision(context, fallbackPolicyId, fallbackMaxLevel)
+    } else {
+      const evaluated = gate.evaluate(context)
+      const receiptValid =
+        evaluated !== null &&
+        typeof evaluated === 'object' &&
+        verifyActionReceipt(evaluated.receipt) &&
+        gate.verifyReceipt(evaluated.receipt) &&
+        evaluated.allowed === (evaluated.receipt.decision === 'allow')
+      decision = receiptValid
+        ? evaluated
+        : failClosedGateDecision(context, fallbackPolicyId, fallbackMaxLevel)
+    }
+  } catch {
+    decision = failClosedGateDecision(context, fallbackPolicyId, fallbackMaxLevel)
+  }
+
+  recordActionReceipt(decision.receipt, options?.onActionReceipt)
+  if (!decision.allowed) {
+    throw new ActionGateDeniedError(decision)
+  }
+  return decision.receipt
+}
 
 function ensurePluginsRegistered(): void {
   if (getAllPlugins().length === 0 && !hasRpcServerProvider()) {
@@ -502,6 +663,7 @@ export async function send<T extends Request>(
   assertLifecycleAllowed(request)
 
   const processed = prepareRequest(request, options)
+  enforceDispatchActionGate(processed, options)
   const entry = getHandlerEntry(processed.type)
   const handler = selectHandler(entry)
 
@@ -537,6 +699,7 @@ export async function* stream<T extends Request>(
   assertLifecycleAllowed(request)
 
   const processed = prepareRequest(request, options)
+  enforceDispatchActionGate(processed, options)
   const entry = getHandlerEntry(processed.type)
   const handler = selectHandler(entry)
   const signal = entry.endsOnAbort ? options?.signal : undefined
@@ -594,6 +757,7 @@ export async function duplex<T extends Request>(
   assertLifecycleAllowed(request)
 
   const processed = prepareRequest(request, options)
+  enforceDispatchActionGate(processed, options)
   const entry = registry[processed.type]
   if (!entry || entry.type !== 'duplex') {
     throw new RPCNoHandlerError(processed.type)

@@ -10,6 +10,8 @@ import { test } from 'node:test'
 import type { HostLogger } from '../src/host-logger.ts'
 import {
   startOpenAICompatibleProxy,
+  verifyOpenCodeActionReceipt,
+  type ActionReceipt,
   type ProxyOptions,
   type Upstream
 } from '../src/openai-compatible-proxy.ts'
@@ -32,6 +34,7 @@ interface StartedServer {
 interface TestResponse {
   readonly statusCode: number
   readonly body: string
+  readonly headers: Record<string, string | string[] | undefined>
 }
 
 function readBody(req: IncomingMessage): Promise<Buffer> {
@@ -88,12 +91,14 @@ function postJson(
   port: number,
   path: string,
   body: unknown,
-  authorization: string | null = `Bearer ${PROXY_TOKEN}`
+  authorization: string | null = `Bearer ${PROXY_TOKEN}`,
+  extraHeaders?: Record<string, string>
 ): Promise<TestResponse> {
   const raw = JSON.stringify(body)
   const headers: Record<string, string> = {
     'content-type': 'application/json',
-    'content-length': String(Buffer.byteLength(raw))
+    'content-length': String(Buffer.byteLength(raw)),
+    ...extraHeaders
   }
   if (authorization !== null) headers['authorization'] = authorization
   return new Promise((resolve, reject) => {
@@ -109,7 +114,11 @@ function postJson(
         const chunks: Buffer[] = []
         res.on('data', (chunk: Buffer) => chunks.push(chunk))
         res.on('end', () =>
-          resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') })
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+            headers: res.headers
+          })
         )
         res.on('error', reject)
       }
@@ -147,7 +156,11 @@ function postUnfinishedBody(
         res.on('data', (c: Buffer) => chunks.push(c))
         res.on('end', () => {
           req.destroy()
-          resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') })
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+            headers: res.headers
+          })
         })
         res.on('error', reject)
       }
@@ -176,7 +189,11 @@ function postRaw(port: number, path: string, body: string): Promise<TestResponse
         const chunks: Buffer[] = []
         res.on('data', (chunk: Buffer) => chunks.push(chunk))
         res.on('end', () =>
-          resolve({ statusCode: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') })
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+            headers: res.headers
+          })
         )
         res.on('error', reject)
       }
@@ -632,6 +649,106 @@ test('proxy flushes final partial think-tag text before SSE done', async () => {
   }
 })
 
+test('proxy emits a verifiable allow ActionReceipt and receipt hash header for permitted requests', async () => {
+  const receipts: ActionReceipt[] = []
+  const upstreamServer = await startServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  const proxy = await startProxy({
+    getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstreamServer.port) }),
+    maxAgencyLevel: 2,
+    onActionReceipt: (receipt) => receipts.push(receipt)
+  })
+  try {
+    const res = await postJson(proxy.port, '/v1/chat/completions', {
+      messages: [{ role: 'user', content: 'hello' }]
+    })
+    assert.equal(res.statusCode, 200)
+    assert.equal(receipts.length, 1)
+    assert.equal(receipts[0]?.decision, 'allow')
+    assert.equal(receipts[0]?.agencyLevel, 1)
+    assert.equal(verifyOpenCodeActionReceipt(receipts[0]!), true)
+    assert.equal(res.headers['x-qvac-receipt-hash'], receipts[0]?.receiptHash)
+  } finally {
+    await proxy.close()
+    await upstreamServer.close()
+  }
+})
+
+test('proxy ActionGate blocks requests above AgencyThreshold with a verifiable denial receipt before touching upstream', async () => {
+  let upstreamHits = 0
+  const receipts: ActionReceipt[] = []
+  const upstreamServer = await startServer((_req, res) => {
+    upstreamHits += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  const proxy = await startProxy({
+    getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstreamServer.port) }),
+    maxAgencyLevel: 1,
+    onActionReceipt: (receipt) => receipts.push(receipt)
+  })
+  try {
+    const res = await postJson(proxy.port, '/v1/chat/completions', {
+      messages: [{ role: 'user', content: 'run tool' }],
+      tools: [{ type: 'function', function: { name: 'exec' } }]
+    })
+    assert.equal(res.statusCode, 403)
+    assert.equal(upstreamHits, 0)
+    const parsed = JSON.parse(res.body) as {
+      error: { code: string; receipt: ActionReceipt }
+    }
+    assert.equal(parsed.error.code, 'action_gate_denied')
+    assert.equal(parsed.error.receipt.decision, 'deny')
+    assert.equal(parsed.error.receipt.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+    assert.equal(parsed.error.receipt.agencyLevel, 2)
+    assert.equal(parsed.error.receipt.maxAgencyLevel, 1)
+    assert.equal(verifyOpenCodeActionReceipt(parsed.error.receipt), true)
+    assert.equal(res.headers['x-qvac-receipt-hash'], parsed.error.receipt.receiptHash)
+    assert.equal(receipts.length, 1)
+    assert.equal(receipts[0]?.receiptHash, parsed.error.receipt.receiptHash)
+  } finally {
+    await proxy.close()
+    await upstreamServer.close()
+  }
+})
+
+test('proxy ActionGate fails closed on invalid context headers with a verifiable denial receipt', async () => {
+  let upstreamHits = 0
+  const upstreamServer = await startServer((_req, res) => {
+    upstreamHits += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  const proxy = await startProxy({
+    getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstreamServer.port) }),
+    maxAgencyLevel: 2
+  })
+  try {
+    const res = await postJson(
+      proxy.port,
+      '/v1/chat/completions',
+      { messages: [{ role: 'user', content: 'hi' }] },
+      `Bearer ${PROXY_TOKEN}`,
+      { 'x-qvac-actor-id': '   ' }
+    )
+    assert.equal(res.statusCode, 403)
+    assert.equal(upstreamHits, 0)
+    const parsed = JSON.parse(res.body) as {
+      error: { code: string; receipt: ActionReceipt }
+    }
+    assert.equal(parsed.error.code, 'action_gate_denied')
+    assert.equal(parsed.error.receipt.decision, 'deny')
+    assert.equal(parsed.error.receipt.reason, 'INVALID_CONTEXT')
+    assert.equal(verifyOpenCodeActionReceipt(parsed.error.receipt), true)
+    assert.equal(verifyOpenCodeActionReceipt({ ...parsed.error.receipt, decision: 'allow' }), false)
+  } finally {
+    await proxy.close()
+    await upstreamServer.close()
+  }
+})
+
 test(
   'proxy rejects requests with Content-Length exceeding maxRequestBodyBytes with 413 without touching upstream',
   { timeout: 5_000 },
@@ -690,7 +807,8 @@ test(
               req.destroy()
               resolve({
                 statusCode: response.statusCode ?? 0,
-                body: Buffer.concat(chunks).toString('utf8')
+                body: Buffer.concat(chunks).toString('utf8'),
+                headers: response.headers
               })
             })
             response.on('error', reject)

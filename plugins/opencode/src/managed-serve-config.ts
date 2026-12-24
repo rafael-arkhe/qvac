@@ -18,6 +18,7 @@ export interface ManagedServeHostConfig {
   readonly debug: boolean
   readonly logFile: string | undefined
   readonly serveBinPath: string | undefined
+  readonly maxAgencyLevel?: number | undefined
 }
 
 function numberFromEnv(value: string | undefined, fallback: number): number {
@@ -45,7 +46,8 @@ export function resolveManagedServeHostConfig(env: NodeJS.ProcessEnv): ManagedSe
     upstreamTimeoutMs: numberFromEnv(env['QVAC_UPSTREAM_TIMEOUT_MS'], 300_000),
     debug: options.debug,
     logFile: env['QVAC_HOST_LOG'],
-    serveBinPath: options.serveBinPath
+    serveBinPath: options.serveBinPath,
+    maxAgencyLevel: options.maxAgencyLevel
   }
 }
 

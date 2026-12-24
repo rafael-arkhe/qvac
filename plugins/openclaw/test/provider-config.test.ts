@@ -22,6 +22,7 @@ import type {
 import { fakeQvacSkip, makeFakeQvac, startSquatter } from './helpers/fake-qvac.ts'
 import {
   DEFAULT_OPTIONS,
+  OpenClawActionGateError,
   UNVERIFIED_BASE_URL,
   applyQvacSetupConfig,
   createOpenClawModels,
@@ -32,8 +33,10 @@ import {
   generateApiKey,
   normalizeApiKey,
   openClawModels,
+  prepareQvacRuntimeAuth,
   registerQvacProvider,
-  resolveOptions
+  resolveOptions,
+  verifyOpenClawActionReceipt
 } from '../src/provider-config.ts'
 
 const TEST_KEY = 'abcdefghijklmnopqrstuvwxyzABCDE_'
@@ -631,3 +634,60 @@ test(
     }
   }
 )
+
+test('prepareQvacRuntimeAuth blocks actions above AgencyThreshold with verifiable denial receipt', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'qvac-openclaw-gate-test-'))
+  const keyFile = join(stateDir, 'plugins', 'qvac', 'api-key')
+  try {
+    await assert.rejects(
+      prepareQvacRuntimeAuth(undefined, {
+        apiKeyFile: keyFile,
+        tools: true,
+        maxAgencyLevel: 1,
+        qvacCommand: '/nonexistent/should-never-spawn'
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof OpenClawActionGateError)
+        assert.equal(error.decision.allowed, false)
+        assert.equal(error.decision.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+        assert.equal(error.receipt.decision, 'deny')
+        assert.equal(error.receipt.agencyLevel, 2)
+        assert.equal(error.receipt.maxAgencyLevel, 1)
+        assert.equal(verifyOpenClawActionReceipt(error.receipt), true)
+        assert.equal(verifyOpenClawActionReceipt({ ...error.receipt, decision: 'allow' }), false)
+        return true
+      }
+    )
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})
+
+test('prepareQvacRuntimeAuth blocks invalid context fail-closed with verifiable denial receipt', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'qvac-openclaw-gate-ctx-test-'))
+  const keyFile = join(stateDir, 'plugins', 'qvac', 'api-key')
+  try {
+    await assert.rejects(
+      prepareQvacRuntimeAuth(
+        undefined,
+        {
+          apiKeyFile: keyFile,
+          tools: false,
+          maxAgencyLevel: 2,
+          qvacCommand: '/nonexistent/should-never-spawn'
+        },
+        { actionContext: { actorId: '   ', origin: '' } }
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof OpenClawActionGateError)
+        assert.equal(error.decision.allowed, false)
+        assert.equal(error.decision.reason, 'INVALID_CONTEXT')
+        assert.equal(error.receipt.decision, 'deny')
+        assert.equal(verifyOpenClawActionReceipt(error.receipt), true)
+        return true
+      }
+    )
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true })
+  }
+})

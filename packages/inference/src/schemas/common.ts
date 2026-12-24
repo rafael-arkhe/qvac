@@ -346,5 +346,12 @@ export type Request = z.input<typeof requestSchema>
 export type Response = z.infer<typeof responseSchema>
 export type RPCOptions = z.infer<typeof rpcOptionsSchema>
 
+import type { ActionContext, ActionGateProtocol, ActionReceipt } from '@/action-gate'
+
 /** `signal` aborting ends the call and cancels its request on the worker. */
-export type AbortableRPCOptions = RPCOptions & { signal?: AbortSignalLike }
+export type AbortableRPCOptions = RPCOptions & {
+  signal?: AbortSignalLike
+  actionContext?: Partial<ActionContext>
+  actionGate?: ActionGateProtocol
+  onActionReceipt?: (receipt: ActionReceipt) => void
+}

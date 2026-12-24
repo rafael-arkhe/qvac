@@ -116,4 +116,15 @@ export const QvacManagedServe = Plugin.define({
   }
 })
 
+export {
+  createOpenCodeActionGate,
+  DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY,
+  verifyOpenCodeActionReceipt,
+  type ActionContext,
+  type ActionGateProtocol,
+  type ActionReceipt,
+  type AgencyThresholdPolicy,
+  type GateDecision
+} from './openai-compatible-proxy.js'
+
 export default QvacManagedServe

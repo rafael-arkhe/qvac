@@ -40,6 +40,8 @@ export interface ResolvedOptions {
   // Force `qvac/<model>` as this project's default model so plain
   // `opencode` uses it. Off leaves any user-configured default untouched.
   readonly setDefaultModel: boolean
+  // Maximum agency level permitted by the fail-closed ActionGate (default 2).
+  readonly maxAgencyLevel: number
 }
 
 export const DEFAULT_OPTIONS: ResolvedOptions = {
@@ -54,7 +56,8 @@ export const DEFAULT_OPTIONS: ResolvedOptions = {
   readyTimeoutMs: 1_800_000,
   listenTimeoutMs: 30_000,
   debug: false,
-  setDefaultModel: true
+  setDefaultModel: true,
+  maxAgencyLevel: 2
 }
 
 // A partial, unvalidated option set from any single source (qvac.json, the
@@ -144,7 +147,11 @@ export function mergeOptions(...sources: readonly RawOptions[]): ResolvedOptions
     setDefaultModel:
       merged.setDefaultModel === undefined
         ? DEFAULT_OPTIONS.setDefaultModel
-        : coerceBoolean('setDefaultModel', merged.setDefaultModel)
+        : coerceBoolean('setDefaultModel', merged.setDefaultModel),
+    maxAgencyLevel:
+      merged.maxAgencyLevel === undefined
+        ? DEFAULT_OPTIONS.maxAgencyLevel
+        : coerceNumber('maxAgencyLevel', merged.maxAgencyLevel)
   }
 }
 
@@ -167,6 +174,9 @@ export function optionsFromEnv(env: NodeJS.ProcessEnv): RawOptions {
   if (env['QVAC_DEBUG'] !== undefined) raw.debug = env['QVAC_DEBUG']
   if (env['QVAC_SET_DEFAULT_MODEL'] !== undefined) {
     raw.setDefaultModel = env['QVAC_SET_DEFAULT_MODEL']
+  }
+  if (env['QVAC_MAX_AGENCY_LEVEL'] !== undefined) {
+    raw.maxAgencyLevel = env['QVAC_MAX_AGENCY_LEVEL']
   }
   return raw
 }
@@ -221,6 +231,7 @@ export function hostEnv(options: ResolvedOptions): Record<string, string> {
     QVAC_SHIM: String(options.shim),
     QVAC_READY_TIMEOUT_MS: String(options.readyTimeoutMs),
     QVAC_DEBUG: String(options.debug),
+    QVAC_MAX_AGENCY_LEVEL: String(options.maxAgencyLevel),
     ...(options.serveBinPath !== undefined ? { QVAC_SERVE_BIN_PATH: options.serveBinPath } : {})
   }
 }
