@@ -35,6 +35,7 @@ import {
   withObjectArguments
 } from '@/utils/tools/shared'
 
+// Shared internal contract types for completion normalization.
 type NormalizerState =
   | 'content'
   | 'thinkingFraming'
@@ -55,20 +56,6 @@ type FrameSpec = {
   // value opens only right after `after`, so a stray value tag is text.
   skipValues?: { open: string; close: string; after: string }
 }
-
-const BARE_FUNCTION_FRAME: FrameSpec = {
-  open: BARE_FUNCTION_OPEN,
-  close: BARE_FUNCTION_CLOSE,
-  bare: true
-}
-
-// Special-token-shaped markers a template emits after a call (`<|tool_response>`,
-// `<|start|>assistant`); they say nothing about whether the call was made.
-const PROTOCOL_TOKEN = /^(?:<\|[^<>\s]{0,40}>(?:assistant)?|<[^<>\s|]{1,40}\|>|<｜[^<>]{0,40}>)/
-const MAX_PENDING_PROTOCOL_TOKEN = 48
-const ROLE_SUFFIX = 'assistant'
-
-export const MAX_TOOL_FRAME_CHARS = 1_048_576
 
 // Always-stripped protocol markers emitted by the model's chat template.
 // The capture-gated `<think>` convention lives separately (BUILTIN_THINKING).
@@ -98,10 +85,45 @@ type DialectSpec = {
   toolHeader?: string
 }
 
+type Dialect = NonNullable<NormalizerConfig['toolDialect']>
+
+type FrameKind = 'tool' | 'thinking' | 'content'
+
+type BareJsonProgress = { at: number; calls: number }
+
+// `textAt`: where text after complete calls starts.
+type BareJsonScan = {
+  kind: 'calls' | 'pending' | 'undecided' | 'text'
+  openAt: number
+  textAt?: number
+  // Where the last finished call ends, and the calls up to there: a later scan
+  // of the same text, grown at the end, resumes there.
+  scanned: BareJsonProgress
+}
+
+// Bracket depth of an object still open, kept as text arrives so a long call
+// is rescanned only once it closes. Counts like `jsonObjectEnd`.
+// `start`: where it opens in the held text.
+type OpenObject = { start: number; depth: number; inString: boolean; escaped: boolean }
+
+// Frozen public exports: MAX_TOOL_FRAME_CHARS, CompletionNormalizer, createCompletionNormalizer.
+export const MAX_TOOL_FRAME_CHARS = 1_048_576
+export type CompletionNormalizer = ReturnType<typeof createCompletionNormalizer>
+
+const BARE_FUNCTION_FRAME: FrameSpec = {
+  open: BARE_FUNCTION_OPEN,
+  close: BARE_FUNCTION_CLOSE,
+  bare: true
+}
+
+// Special-token-shaped markers a template emits after a call (`<|tool_response>`,
+// `<|start|>assistant`); they say nothing about whether the call was made.
+const PROTOCOL_TOKEN = /^(?:<\|[^<>\s]{0,40}>(?:assistant)?|<[^<>\s|]{1,40}\|>|<｜[^<>]{0,40}>)/
+const MAX_PENDING_PROTOCOL_TOKEN = 48
+const ROLE_SUFFIX = 'assistant'
+
 // Longest call name held after a tool header before it is released as text.
 const MAX_TOOL_HEADER_NAME = 128
-
-type Dialect = NonNullable<NormalizerConfig['toolDialect']>
 
 // V4.1 puts a space after the DSML token: `<｜DSML｜ invoke name=…>`. Every
 // wrapper the parser reads is framed, so its calls are not demoted as text.
@@ -207,10 +229,6 @@ const DIALECT_SPECS: Record<Dialect, DialectSpec> = {
 const THINK_OPEN = '<think>'
 const THINK_CLOSE = '</think>'
 const BUILTIN_THINKING: FrameSpec = { open: THINK_OPEN, close: THINK_CLOSE }
-
-type FrameKind = 'tool' | 'thinking' | 'content'
-
-export type CompletionNormalizer = ReturnType<typeof createCompletionNormalizer>
 
 // An unfinished bare block naming a declared tool is a cut-off call, not prose.
 function namesDeclaredTool(raw: string, frame: FrameSpec, tools: readonly { name: string }[]) {
@@ -340,18 +358,6 @@ function checkOpenCallHead(obj: string, tools: readonly { name: string }[], enve
   return PARTIAL_STRING_VALUE.test(rest) && rest.length < MAX_CALL_HEAD ? 'undecided' : 'text'
 }
 
-// `textAt`: where text after complete calls starts.
-type BareJsonScan = {
-  kind: 'calls' | 'pending' | 'undecided' | 'text'
-  openAt: number
-  textAt?: number
-  // Where the last finished call ends, and the calls up to there: a later scan
-  // of the same text, grown at the end, resumes there.
-  scanned: BareJsonProgress
-}
-
-type BareJsonProgress = { at: number; calls: number }
-
 // Leading whitespace and call separators, as text that follows earlier calls has.
 const LEADING_SEPARATORS = /^[\s;,]+/
 
@@ -395,11 +401,6 @@ function scanBareJsonCalls(
   }
   return { kind: calls > 0 ? 'calls' : 'undecided', openAt: -1, scanned }
 }
-
-// Bracket depth of an object still open, kept as text arrives so a long call
-// is rescanned only once it closes. Counts like `jsonObjectEnd`.
-// `start`: where it opens in the held text.
-type OpenObject = { start: number; depth: number; inString: boolean; escaped: boolean }
 
 // Feeds `text` in; false once the object closes.
 function advanceOpenObject(open: OpenObject, text: string) {
