@@ -6,6 +6,13 @@ import {
   type ServerResponse
 } from 'node:http'
 
+import {
+  PluginActionGateDeniedError,
+  createPluginActionGate,
+  hashActionPayload,
+  type PluginActionGate
+} from '@qvac/ai-sdk-provider/action-gate'
+
 import type { HostLogger } from './host-logger.js'
 import {
   flattenMessages,
@@ -37,6 +44,7 @@ export interface ProxyOptions {
   readonly getImageInput: () => ImageInput
   readonly upstreamTimeoutMs: number
   readonly logger: HostLogger
+  readonly actionGate?: PluginActionGate | undefined
 }
 
 export interface StartedOpenAICompatibleProxy {
@@ -44,7 +52,7 @@ export interface StartedOpenAICompatibleProxy {
   close: () => Promise<void>
 }
 
-type SerializedRunner = (work: () => Promise<void>) => Promise<void>
+type SerializedRunner = (work: () => Promise<number | undefined>) => Promise<number | undefined>
 
 export function originOf(baseURL: string): Upstream {
   const u = new URL(baseURL)
@@ -116,7 +124,7 @@ function isInferenceRequest(req: IncomingMessage): boolean {
 
 function createSerializedRunner(): SerializedRunner {
   let tail: Promise<void> = Promise.resolve()
-  return async (work: () => Promise<void>): Promise<void> => {
+  return async (work: () => Promise<number | undefined>): Promise<number | undefined> => {
     const previous = tail
     let release!: () => void
     tail = new Promise<void>((resolve) => {
@@ -124,7 +132,7 @@ function createSerializedRunner(): SerializedRunner {
     })
     await previous.catch(() => {})
     try {
-      await work()
+      return await work()
     } finally {
       release()
     }
@@ -249,17 +257,17 @@ async function forwardToUpstream(
   upstream: Upstream,
   apiKey: string,
   options: ProxyOptions
-): Promise<void> {
+): Promise<number | undefined> {
   // A caller that gave up while queued must not start work: its `close` already
   // fired, so nothing below would cancel the upstream request.
-  if (res.destroyed) return
-  await new Promise<void>((resolve) => {
+  if (res.destroyed) return undefined
+  return await new Promise<number | undefined>((resolve) => {
     let settled = false
-    const finish = (): void => {
+    const finish = (statusCode?: number): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      resolve()
+      resolve(statusCode)
     }
     const proxyReq = httpRequest(
       {
@@ -270,28 +278,29 @@ async function forwardToUpstream(
         headers: buildForwardHeaders(req, body.length, apiKey)
       },
       (proxyRes) => {
+        const statusCode = proxyRes.statusCode ?? 502
         options.logger.trace(
           `<- ${proxyRes.statusCode ?? '?'} headers=${((Date.now() - reqStart) / 1000).toFixed(1)}s`
         )
-        proxyRes.on('end', finish)
-        proxyRes.on('close', finish)
-        proxyRes.on('error', finish)
+        proxyRes.on('end', () => finish(statusCode))
+        proxyRes.on('close', () => finish(statusCode))
+        proxyRes.on('error', () => finish(statusCode))
         pipeResponse(proxyRes, res, reqStart, options)
       }
     )
     const timer = setTimeout(() => {
       proxyReq.destroy()
       writeProxyError(res, 504, `qvac serve proxy timeout after ${options.upstreamTimeoutMs}ms`)
-      finish()
+      finish(504)
     }, options.upstreamTimeoutMs)
     timer.unref()
     proxyReq.on('error', (err) => {
       writeProxyError(res, 502, `qvac serve proxy error: ${String(err)}`)
-      finish()
+      finish(502)
     })
     res.on('close', () => {
       proxyReq.destroy()
-      finish()
+      finish(undefined)
     })
     if (body.length > 0) proxyReq.write(body)
     proxyReq.end()
@@ -304,7 +313,8 @@ async function handleRequest(
   rawBody: Buffer,
   reqStart: number,
   options: ProxyOptions,
-  runInference: SerializedRunner
+  runInference: SerializedRunner,
+  actionGate: PluginActionGate
 ): Promise<void> {
   // Defense in depth: the connection handler already refuses unauthenticated
   // callers before a body is read, so reaching this is a wiring mistake.
@@ -313,57 +323,96 @@ async function handleRequest(
     return
   }
 
+  const method = req.method ?? 'UNKNOWN'
+  const url = req.url ?? '/'
+  const action = isInferenceRequest(req) ? 'proxy.chatCompletions' : 'proxy.request'
+  const inputHash = hashActionPayload({
+    method,
+    url,
+    bodySha256: hashActionPayload(rawBody)
+  })
+
   try {
-    await options.whenUpstream
+    await actionGate.execute(
+      {
+        plugin: 'opencode',
+        action,
+        target: `${method} ${url}`,
+        inputHash
+      },
+      async () => {
+        try {
+          await options.whenUpstream
+        } catch (err) {
+          // Managed startup failed or the host is stopping. The reason is a structured
+          // plugin error, never anything carrying a credential.
+          writeProxyError(
+            res,
+            503,
+            err instanceof Error ? err.message : 'qvac serve is not available'
+          )
+          return { statusCode: 503 }
+        }
+
+        // After the wait: a request queued during startup must see the image support
+        // the serve ended up with, not the one it was asked to start with.
+        let body = rawBody
+        const contentType = req.headers['content-type'] ?? ''
+        if (
+          options.openAICompatTransforms &&
+          contentType.includes('application/json') &&
+          body.length > 0
+        ) {
+          try {
+            const parsed = flattenMessages(
+              JSON.parse(body.toString('utf8')) as ChatCompletionBody,
+              {
+                images: options.getImageInput()
+              }
+            )
+            body = Buffer.from(JSON.stringify(parsed))
+            const msgs = Array.isArray(parsed.messages) ? parsed.messages.length : 0
+            options.logger.trace(`-> ${method} ${url} msgs=${msgs} bytes=${body.length}`)
+          } catch {
+            // forward unchanged
+          }
+        }
+
+        const upstream = options.getUpstream()
+        const apiKey = options.getApiKey()
+        if (upstream === undefined || apiKey === undefined) {
+          writeProxyError(res, 503, 'qvac serve is not available')
+          return { statusCode: 503 }
+        }
+
+        const statusCode = isInferenceRequest(req)
+          ? await runInference(() =>
+              forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options)
+            )
+          : await forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options)
+
+        return { statusCode: statusCode ?? null }
+      }
+    )
   } catch (err) {
-    // Managed startup failed or the host is stopping. The reason is a structured
-    // plugin error, never anything carrying a credential.
-    writeProxyError(res, 503, err instanceof Error ? err.message : 'qvac serve is not available')
-    return
-  }
-
-  // After the wait: a request queued during startup must see the image support
-  // the serve ended up with, not the one it was asked to start with.
-  let body = rawBody
-  const contentType = req.headers['content-type'] ?? ''
-  if (
-    options.openAICompatTransforms &&
-    contentType.includes('application/json') &&
-    body.length > 0
-  ) {
-    try {
-      const parsed = flattenMessages(JSON.parse(body.toString('utf8')) as ChatCompletionBody, {
-        images: options.getImageInput()
+    if (err instanceof PluginActionGateDeniedError) {
+      options.logger.trace(`403 ${method} ${url} (${err.verdict})`)
+      writeProxyError(res, 403, {
+        message: err.message,
+        type: 'action_gate_denied',
+        code: err.verdict
       })
-      body = Buffer.from(JSON.stringify(parsed))
-      const msgs = Array.isArray(parsed.messages) ? parsed.messages.length : 0
-      options.logger.trace(
-        `-> ${req.method ?? '?'} ${req.url ?? '?'} msgs=${msgs} bytes=${body.length}`
-      )
-    } catch {
-      // forward unchanged
+      return
     }
+    throw err
   }
-
-  const upstream = options.getUpstream()
-  const apiKey = options.getApiKey()
-  if (upstream === undefined || apiKey === undefined) {
-    writeProxyError(res, 503, 'qvac serve is not available')
-    return
-  }
-
-  if (isInferenceRequest(req)) {
-    await runInference(() => forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options))
-    return
-  }
-
-  await forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options)
 }
 
 export function startOpenAICompatibleProxy(
   options: ProxyOptions
 ): Promise<StartedOpenAICompatibleProxy> {
   const runInference = createSerializedRunner()
+  const actionGate = options.actionGate ?? createPluginActionGate({ plugin: 'opencode' })
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     res.on('error', () => {})
     req.on('error', () => {})
@@ -378,12 +427,18 @@ export function startOpenAICompatibleProxy(
     const chunks: Buffer[] = []
     req.on('data', (c: Buffer) => chunks.push(c))
     req.on('end', () => {
-      void handleRequest(req, res, Buffer.concat(chunks), reqStart, options, runInference).catch(
-        (err: unknown) => {
-          options.logger.trace(`proxy request error: ${String(err)}`)
-          writeProxyError(res, 500, 'qvac serve proxy internal error')
-        }
-      )
+      void handleRequest(
+        req,
+        res,
+        Buffer.concat(chunks),
+        reqStart,
+        options,
+        runInference,
+        actionGate
+      ).catch((err: unknown) => {
+        options.logger.trace(`proxy request error: ${String(err)}`)
+        writeProxyError(res, 500, 'qvac serve proxy internal error')
+      })
     })
   })
   server.on('error', (err) => options.logger.trace(`proxy server error: ${String(err)}`))
