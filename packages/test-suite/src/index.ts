@@ -7,8 +7,32 @@ export type { ExternalConsumerConfig } from './types/config.js'
 export type { TestExecutor, TestResult } from './core/consumer-base.js'
 export type { TestHandler, TestExecutorConfig } from './types/test-handler.js'
 export type { TestDefinitions, ExtractTest, HandlerFn } from './core/base-executor.js'
+export type {
+  EpistemicStatus,
+  AblationConditionKind,
+  AblationTrialContext,
+  AblationTrialMetrics,
+  AblationHarnessExecutor,
+  AblationExperimentConfig,
+  ResolvedAblationExperimentConfig,
+  AblationSeedSummary,
+  AblationConditionResult,
+  EmpiricalDeltas,
+  PairedStatisticalSummary,
+  ExperimentManifest
+} from './types/ablation-experiment.js'
 
 // Schema exports (for validation)
+export {
+  epistemicStatusSchema,
+  ablationConditionKindSchema,
+  ablationExperimentConfigSchema,
+  ablationSeedSummarySchema,
+  ablationConditionResultSchema,
+  empiricalDeltasSchema,
+  pairedStatisticalSummarySchema,
+  experimentManifestSchema
+} from './types/ablation-experiment.js'
 export { expectationSchema } from './schemas/expectations.js'
 export { mqttConnectionSchema } from './schemas/mqtt-config.js'
 export { testDefinitionSchema, stepSchema } from './types/test-definition.js'
