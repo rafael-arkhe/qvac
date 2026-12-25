@@ -57,7 +57,7 @@ export type {
   AblationVerdict,
   AblationManifest
 } from './schemas/ablation-manifest.js'
-export { runAblation, defaultAblatableRunner } from './cli/commands/ablation-run.js'
+export { runAblation } from './cli/commands/ablation-run.js'
 export type { AblationRunOptions, AblationCliOptions } from './cli/commands/ablation-run.js'
 export { mqttConnectionSchema } from './schemas/mqtt-config.js'
 export { testDefinitionSchema, stepSchema } from './types/test-definition.js'
@@ -86,14 +86,24 @@ export { defineConfig } from './types/config.js'
 export {
   resolveCommitSha,
   createSeededPrng,
-  createDefaultContainmentExecutor,
   computeManifestDigest,
+  computeAblationManifestSha256,
   computeEmpiricalDeltas,
   computePairedStatistics,
+  runAblationSuite,
+  runAblationSuiteSync,
   runAblationExperiment,
   validateExperimentManifest
 } from './core/ablation-harness.js'
-export type { DefaultContainmentOptions } from './core/ablation-harness.js'
+export type { AblationSuiteOptions, AblationSyncRunnerOptions } from './core/ablation-harness.js'
+export {
+  QVAC_MECHANISM_SUITES,
+  createActionGateExperimentExecutor,
+  createModelRegistryExperimentExecutor,
+  createCautionWithoutStopExperimentExecutor,
+  createQvacExperimentExecutor,
+  createQvacHarnessExecutor
+} from './core/qvac-experiments.js'
 export { BatchOrchestrator } from './core/batch-orchestrator.js'
 export { ConsumerBase } from './core/consumer-base.js'
 export { StepInterpreter, StepIncompleteError } from './core/step-interpreter.js'
