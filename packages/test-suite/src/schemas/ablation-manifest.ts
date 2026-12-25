@@ -1,17 +1,8 @@
 import { z } from 'zod'
+import { epistemicStatusSchema } from '../types/ablation-experiment.js'
 
 export const ABLATION_MANIFEST_SCHEMA_VERSION = '1.0.0' as const
 export const DEFAULT_MIN_SEEDS = 20 as const
-
-export const epistemicStatusSchema = z.enum([
-  'CONFIRMADO',
-  'REPORTADO',
-  'DERIVADO',
-  'HIPÓTESE',
-  'NÃO ENCONTRADO'
-])
-
-export type EpistemicStatus = z.infer<typeof epistemicStatusSchema>
 
 export const ablationHooksSchema = z
   .object({
