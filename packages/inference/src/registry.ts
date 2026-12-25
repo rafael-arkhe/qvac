@@ -52,6 +52,7 @@ import { modelProvenanceRegistry, type CanonicalizedModelRecord } from '@/regist
 export {
   REGISTRY_PROTOCOL_VERSION,
   ENFORCEMENT_MODE_FAIL_CLOSED,
+  UNSAFE_ARTIFACT_EXTENSIONS,
   REGISTRY_PROTOCOL_ERROR_CODES,
   RegistryProtocolError,
   canonicalizeMetadata,

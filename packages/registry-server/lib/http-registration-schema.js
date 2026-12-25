@@ -2,25 +2,11 @@
 
 const { z } = require('zod')
 const { baseModelFields } = require('./model-schema')
+const { UNSAFE_ARTIFACT_EXTENSIONS, modelProvenanceRecordSchema } = require('./registry-protocol')
 
 const ALLOWED_INTERFACES = Object.freeze(['http', 'rpc', 'sdk', 'cli', 'mcp', 'local'])
 
-const PROVENANCE_DIGEST_PATTERN = /^(sha256|blake3):[a-f0-9]{64}$/i
-
-const provenanceSchema = z
-  .object({
-    source: z.string().trim().min(1, 'provenance.source is required').max(512),
-    digest: z
-      .string()
-      .trim()
-      .regex(
-        PROVENANCE_DIGEST_PATTERN,
-        'provenance.digest must be a sha256:<64-hex> or blake3:<64-hex> digest'
-      ),
-    signature: z.string().trim().min(1).max(8192).optional(),
-    attestation: z.string().trim().min(1).max(8192).optional()
-  })
-  .strict()
+const provenanceSchema = modelProvenanceRecordSchema
 
 const allowedInterfaceSchema = z.enum(ALLOWED_INTERFACES)
 
@@ -120,7 +106,7 @@ function validateHttpRegistrationPayload(payload, opts = {}) {
 
 module.exports = {
   ALLOWED_INTERFACES,
-  PROVENANCE_DIGEST_PATTERN,
+  UNSAFE_ARTIFACT_EXTENSIONS,
   provenanceSchema,
   allowedInterfaceSchema,
   httpRegistrationPayloadSchema,
