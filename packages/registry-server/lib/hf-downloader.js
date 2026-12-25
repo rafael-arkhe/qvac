@@ -4,7 +4,9 @@ const fs = require('fs')
 const { Readable } = require('stream')
 const { ReadableStream } = require('stream/web')
 const { pipeline } = require('stream/promises')
-const { Agent, fetch, Request } = require('undici')
+const { SAFE_FETCH_ERROR_CODES, createSafeDispatcher, safeFetch } = require('./safe-fetch')
+
+const SECURITY_ERROR_CODES = new Set(Object.values(SAFE_FETCH_ERROR_CODES))
 
 const MAX_ATTEMPTS = 3
 const BACKOFF_MS = 3000
@@ -22,6 +24,7 @@ const TRANSIENT_CODES = new Set([
 
 function isTransientHfDownloadError(err) {
   if (!err) return false
+  if (SECURITY_ERROR_CODES.has(err.code)) return false
   if (typeof err.statusCode === 'number') {
     return err.statusCode === 429 || err.statusCode >= 500
   }
@@ -33,7 +36,7 @@ function isTransientHfDownloadError(err) {
 async function downloadHuggingFace({ url, localPath, accessToken, logger }) {
   // Keep sockets local to this ingest; a parked connection from an earlier
   // download can have been silently closed by the CDN.
-  const dispatcher = new Agent({
+  const dispatcher = createSafeDispatcher({
     keepAliveTimeout: 30000,
     keepAliveMaxTimeout: 30000,
     connect: { timeout: 30000 }
@@ -72,11 +75,18 @@ async function downloadHuggingFace({ url, localPath, accessToken, logger }) {
           headers.Range = `bytes=${offset}-`
           headers['If-Range'] = validator
         }
-        // Invalid URLs or headers are programming errors, not failed I/O.
-        const request = new Request(url, { headers })
+        // Delegate redirect handling, credential stripping, HTTPS->HTTP
+        // downgrade blocking, and SSRF protection to the shared safeFetch.
         try {
-          response = await fetch(request, { dispatcher })
+          const result = await safeFetch(url, { headers, dispatcher })
+          response = result.response
         } catch (err) {
+          if (err instanceof TypeError && err.cause?.code === 'ERR_INVALID_URL') {
+            throw err
+          }
+          if (SECURITY_ERROR_CODES.has(err.code)) {
+            throw err
+          }
           throw downloadFailure(err)
         }
         if (!response.ok) {

@@ -2,6 +2,7 @@ import test from 'brittle'
 import {
   extractHubSha256,
   isHuggingFaceHost,
+  isLinkLocalOrMetadataHost,
   isLoopbackHost,
   isSecureDownloadUrl
 } from '@/utils/url-security'
@@ -34,11 +35,31 @@ test('isHuggingFaceHost: matches the Hub hosts only', (t) => {
   t.absent(isHuggingFaceHost('huggingface.co.evil.com'))
 })
 
-test('isSecureDownloadUrl: https always, http only for loopback', (t) => {
+test('isLinkLocalOrMetadataHost: blocks link-local and cloud metadata hosts', (t) => {
+  t.ok(isLinkLocalOrMetadataHost('169.254.169.254'))
+  t.ok(isLinkLocalOrMetadataHost('169.254.0.1'))
+  t.ok(isLinkLocalOrMetadataHost('100.100.100.200'))
+  t.ok(isLinkLocalOrMetadataHost('[fe80::1]'))
+  t.ok(isLinkLocalOrMetadataHost('fe80::dead:beef'))
+  t.ok(isLinkLocalOrMetadataHost('[fd00:ec2::254]'))
+  t.ok(isLinkLocalOrMetadataHost('::ffff:169.254.169.254'))
+  t.ok(isLinkLocalOrMetadataHost('[::ffff:a9fe:a9fe]'))
+  t.ok(isLinkLocalOrMetadataHost('metadata.google.internal'))
+  t.ok(isLinkLocalOrMetadataHost('metadata.google.internal.'))
+  t.absent(isLinkLocalOrMetadataHost('huggingface.co'))
+  t.absent(isLinkLocalOrMetadataHost('127.0.0.1'))
+  t.absent(isLinkLocalOrMetadataHost('192.0.2.1'))
+})
+
+test('isSecureDownloadUrl: https always (except link-local/metadata), http only for loopback', (t) => {
   t.ok(isSecureDownloadUrl('https://huggingface.co/x'))
   t.ok(isSecureDownloadUrl('https://example.com/model.gguf'))
   t.ok(isSecureDownloadUrl('http://localhost:8080/model.gguf'))
   t.ok(isSecureDownloadUrl('http://127.0.0.1:3000/model.gguf'))
+  t.absent(isSecureDownloadUrl('https://169.254.169.254/latest/meta-data/'))
+  t.absent(isSecureDownloadUrl('https://[fe80::1]/model.gguf'))
+  t.absent(isSecureDownloadUrl('https://[::ffff:169.254.169.254]/model.gguf'))
+  t.absent(isSecureDownloadUrl('https://metadata.google.internal/computeMetadata/v1/'))
   t.absent(isSecureDownloadUrl('http://example.com/model.gguf'))
   t.absent(isSecureDownloadUrl('http://10.0.0.5/model.gguf'))
   t.absent(isSecureDownloadUrl('ftp://example.com/model.gguf'))

@@ -60,6 +60,11 @@ function router(req: http.IncomingMessage, res: http.ServerResponse) {
     res.end()
     return
   }
+  if (url === '/metadata-redirect') {
+    res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' })
+    res.end()
+    return
+  }
   if (url === '/badetag') {
     res.writeHead(200, { etag: '"abc123-2"' })
     res.end('X')
@@ -141,6 +146,24 @@ test('safeFetch: rejects a redirect loop past the maximum hop count', async (t) 
   t.teardown(() => server.close())
 
   await rejects(t, () => safeFetch(`${server.base}/loop`), InsecureModelSourceError)
+})
+
+test('safeFetch: rejects link-local and cloud metadata targets directly and via redirect', async (t) => {
+  const server = await startServer(router)
+  t.teardown(() => server.close())
+
+  await rejects(
+    t,
+    () => safeFetch('http://169.254.169.254/latest/meta-data/'),
+    InsecureModelSourceError
+  )
+  await rejects(t, () => safeFetch('https://[fe80::1]/model.gguf'), InsecureModelSourceError)
+  await rejects(
+    t,
+    () => safeFetch('https://metadata.google.internal/computeMetadata/v1/'),
+    InsecureModelSourceError
+  )
+  await rejects(t, () => safeFetch(`${server.base}/metadata-redirect`), InsecureModelSourceError)
 })
 
 test('safeFetch: HEAD captures the hash from the redirect hop', async (t) => {

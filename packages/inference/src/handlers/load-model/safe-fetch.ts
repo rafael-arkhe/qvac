@@ -7,6 +7,7 @@ import {
   acceptsHuggingFaceToken,
   extractHubSha256,
   isHuggingFaceHost,
+  isLinkLocalOrMetadataHost,
   isSecureDownloadUrl,
   type HeaderBag
 } from '@/utils/url-security'
@@ -68,7 +69,14 @@ export interface SafeFetchOptions {
   readToken?: () => string | undefined
 }
 
+function assertNotLinkLocalOrMetadata(url: URL): void {
+  if (isLinkLocalOrMetadataHost(url.hostname)) {
+    throw new InsecureModelSourceError(url.href, 'link-local and cloud metadata hosts are blocked')
+  }
+}
+
 function assertSecureHop(url: URL, previous: URL | null): void {
+  assertNotLinkLocalOrMetadata(url)
   if (isSecureDownloadUrl(url)) return
   const reason = previous
     ? `${previous.protocol}//${previous.host} redirected to plaintext HTTP, which is only allowed for loopback`
@@ -179,6 +187,7 @@ export async function safeFetch(
 
   for (;;) {
     if (signal?.aborted) throw new DownloadCancelledError()
+    assertNotLinkLocalOrMetadata(current)
     if (enforceSecureTransport) assertSecureHop(current, previous)
 
     const res = await requestOnce(current, method, headers, timeoutMs, signal)
