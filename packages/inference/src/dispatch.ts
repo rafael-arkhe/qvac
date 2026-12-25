@@ -61,8 +61,10 @@ import {
   AGENCY_LEVEL,
   ActionGateDeniedError,
   DEFAULT_AGENCY_THRESHOLD_POLICY,
-  createActionGate,
   createActionReceipt,
+  getActiveActionGate,
+  resetActiveActionGate,
+  setActiveActionGate,
   verifyActionReceipt,
   type ActionContext,
   type ActionGateProtocol,
@@ -90,8 +92,6 @@ let readyPromise: Promise<void> | null = null
 let generation = 0
 
 const MAX_RECEIPT_HISTORY = 256
-const defaultActionGate: ActionGateProtocol = createActionGate(DEFAULT_AGENCY_THRESHOLD_POLICY)
-let activeActionGate: ActionGateProtocol = defaultActionGate
 const actionReceipts: ActionReceipt[] = []
 
 function recordActionReceipt(
@@ -106,23 +106,15 @@ function recordActionReceipt(
 }
 
 export function getActionGate(): ActionGateProtocol {
-  return activeActionGate
+  return getActiveActionGate()
 }
 
 export function setActionGate(gate: ActionGateProtocol): void {
-  if (
-    gate === null ||
-    typeof gate !== 'object' ||
-    typeof gate.evaluate !== 'function' ||
-    typeof gate.verifyReceipt !== 'function'
-  ) {
-    throw new TypeError('ActionGate must implement ActionGateProtocol')
-  }
-  activeActionGate = gate
+  setActiveActionGate(gate)
 }
 
 export function resetActionGate(): void {
-  activeActionGate = defaultActionGate
+  resetActiveActionGate()
 }
 
 export function getLastActionReceipt(): ActionReceipt | undefined {
@@ -193,7 +185,7 @@ function failClosedGateDecision(
 }
 
 function enforceDispatchActionGate(request: Request, options?: AbortableRPCOptions): ActionReceipt {
-  const gate = options?.actionGate ?? activeActionGate
+  const gate = options?.actionGate ?? getActiveActionGate()
   const context = buildDispatchActionContext(request, options)
   const fallbackPolicyId =
     typeof gate?.policy?.policyId === 'string' && gate.policy.policyId

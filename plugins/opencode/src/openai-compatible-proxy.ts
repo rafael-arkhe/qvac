@@ -43,6 +43,17 @@ export type {
   GateDecision
 }
 
+export interface ProxyToolBlockedPayload {
+  readonly error: {
+    readonly message: string
+    readonly type: 'action_gate_denied'
+    readonly code: 'action_gate_denied'
+    readonly reason: ActionGateReason
+    readonly toolName: string
+    readonly receipt: ActionReceipt
+  }
+}
+
 export const DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = Object.freeze({
   policyId: 'qvac.opencode.action-gate.v1',
   maxAgencyLevel: 2,
@@ -52,6 +63,8 @@ export const DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = O
     'opencode.request': 1,
     'opencode.host.startManagedServe': 1,
     'opencode.chat.tools': 2,
+    'opencode.chat.tool_call': 2,
+    'opencode.plugin.invoke': 2,
     'opencode.host.startManagedServe.tools': 2,
     'opencode.mutate': 3
   }),

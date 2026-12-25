@@ -86,6 +86,13 @@ export interface ActionGateProtocol {
   verifyReceipt(receipt: ActionReceipt): boolean
 }
 
+export interface OrchestrateActionGateOptions {
+  readonly actionGate?: ActionGateProtocol | undefined
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+  readonly actorId?: string | undefined
+  readonly origin?: string | undefined
+}
+
 export const DEFAULT_OPERATION_AGENCY_LEVELS: Readonly<Record<string, number>> = Object.freeze({
   // Level 0: observe (read-only)
   heartbeat: AGENCY_LEVEL.OBSERVE,
@@ -140,12 +147,13 @@ export const DEFAULT_OPERATION_AGENCY_LEVELS: Readonly<Record<string, number>> =
   worldStepStream: AGENCY_LEVEL.INFER,
   worldSceneStream: AGENCY_LEVEL.INFER,
   classify: AGENCY_LEVEL.INFER,
-  pluginInvoke: AGENCY_LEVEL.INFER,
-  pluginInvokeStream: AGENCY_LEVEL.INFER,
   vla: AGENCY_LEVEL.INFER,
 
-  // Level 2: act (agentic orchestration, tool execution, finetuning, RPC servers)
+  // Level 2: act (agentic orchestration, tool execution, plugin dispatch, finetuning, RPC servers)
   completionOrchestrate: AGENCY_LEVEL.ACT,
+  toolCallback: AGENCY_LEVEL.ACT,
+  pluginInvoke: AGENCY_LEVEL.ACT,
+  pluginInvokeStream: AGENCY_LEVEL.ACT,
   finetune: AGENCY_LEVEL.ACT,
   startRpcServer: AGENCY_LEVEL.ACT,
   stopRpcServer: AGENCY_LEVEL.ACT,
@@ -160,7 +168,7 @@ export const DEFAULT_OPERATION_AGENCY_LEVELS: Readonly<Record<string, number>> =
 
 export const DEFAULT_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = Object.freeze({
   policyId: 'qvac.action-gate.default.v1',
-  maxAgencyLevel: AGENCY_LEVEL.MUTATE,
+  maxAgencyLevel: AGENCY_LEVEL.INFER,
   operationLevels: DEFAULT_OPERATION_AGENCY_LEVELS,
   defaultUnknownActionLevel: AGENCY_LEVEL.PRIVILEGED,
   requireValidContext: true
@@ -585,4 +593,29 @@ export function createActionGate(
     evaluate,
     verifyReceipt: verifyActionReceipt
   })
+}
+
+const defaultActiveActionGate: ActionGateProtocol = createActionGate(
+  DEFAULT_AGENCY_THRESHOLD_POLICY
+)
+let activeActionGate: ActionGateProtocol = defaultActiveActionGate
+
+export function getActiveActionGate(): ActionGateProtocol {
+  return activeActionGate
+}
+
+export function setActiveActionGate(gate: ActionGateProtocol): void {
+  if (
+    gate === null ||
+    typeof gate !== 'object' ||
+    typeof gate.evaluate !== 'function' ||
+    typeof gate.verifyReceipt !== 'function'
+  ) {
+    throw new TypeError('ActionGate must implement ActionGateProtocol')
+  }
+  activeActionGate = gate
+}
+
+export function resetActiveActionGate(): void {
+  activeActionGate = defaultActiveActionGate
 }
