@@ -229,10 +229,33 @@ function assertLlamaLoadKind (loadKind: LlamaLoadKind): void {
   }
 }
 
+const UNSAFE_ARTIFACT_EXTENSIONS = Object.freeze([
+  '.pkl',
+  '.pickle',
+  '.pt',
+  '.pth',
+  '.ckpt',
+  '.bin'
+] as const)
+
+function assertSafeModelPath (modelPath: string): void {
+  const stripped = modelPath.trim().split(/[?#]/)[0]?.toLowerCase() ?? ''
+  for (const ext of UNSAFE_ARTIFACT_EXTENSIONS) {
+    if (stripped.endsWith(ext)) {
+      const err = new TypeError(
+        `UNSAFE_MODEL_FORMAT: Fit process modelPath "${modelPath}" uses disallowed serialization extension "${ext}"`
+      ) as TypeError & { code: string }
+      err.code = 'UNSAFE_MODEL_FORMAT'
+      throw err
+    }
+  }
+}
+
 function assertFitLlamaProcessConfig (config: FitLlamaProcessConfig): void {
   if (!isRecord(config) || typeof config.modelPath !== 'string' || config.modelPath.length === 0) {
     throw new TypeError('Fit process llama config modelPath must be a non-empty string')
   }
+  assertSafeModelPath(config.modelPath)
   const allowedFields = new Set(['modelPath', 'params', 'backendsDir', 'marginMiB', 'nCtxMin'])
   for (const key of Object.keys(config)) {
     if (!allowedFields.has(key)) {
@@ -282,6 +305,9 @@ function assertFitLlamaProcessConfig (config: FitLlamaProcessConfig): void {
 }
 
 export function encodeFitProcessRequest (config: FitConfig): string {
+  if (isRecord(config) && typeof config.modelPath === 'string') {
+    assertSafeModelPath(config.modelPath)
+  }
   return encodeFitProcessRequestEnvelope({
     version: FIT_PROCESS_PROTOCOL_VERSION,
     config

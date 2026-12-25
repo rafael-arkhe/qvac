@@ -8,6 +8,8 @@ const test = require('node:test')
 
 const {
   FIT_PROCESS_PROTOCOL_VERSION,
+  encodeFitProcessRequest,
+  encodeFitLlamaProcessRequest,
   resolveFitProcessRunnerPath,
   formatRegistryFitMetadata,
   toCanonicalRegistryFitMetadata
@@ -104,4 +106,18 @@ test('toCanonicalRegistryFitMetadata fails closed on malformed fit results', () 
       }),
     TypeError
   )
+})
+
+test('encodeFitProcessRequest and encodeFitLlamaProcessRequest reject unsafe serialization extensions with UNSAFE_MODEL_FORMAT', () => {
+  for (const ext of ['.pkl', '.pickle', '.pt', '.pth', '.ckpt', '.bin']) {
+    const modelPath = `/models/weights${ext}`
+    assert.throws(
+      () => encodeFitProcessRequest({ modelPath }),
+      (err) => err instanceof TypeError && err.code === 'UNSAFE_MODEL_FORMAT'
+    )
+    assert.throws(
+      () => encodeFitLlamaProcessRequest('completion', { modelPath, params: {} }),
+      (err) => err instanceof TypeError && err.code === 'UNSAFE_MODEL_FORMAT'
+    )
+  }
 })
