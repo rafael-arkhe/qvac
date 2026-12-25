@@ -1,6 +1,8 @@
 'use strict'
 
+const crypto = require('crypto')
 const http = require('http')
+const net = require('net')
 const ReadyResource = require('ready-resource')
 const {
   ALLOWED_INTERFACES,
@@ -14,6 +16,54 @@ const DEFAULT_MAX_BODY_BYTES = 64 * 1024
 
 const ERR_UNAUTHORIZED = 'ERR_UNAUTHORIZED'
 const ERR_FORBIDDEN_ORIGIN = 'ERR_FORBIDDEN_ORIGIN'
+
+function isLoopbackHost(host) {
+  if (typeof host !== 'string') return false
+  const normalized = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+  if (!normalized) return false
+  if (normalized === 'localhost' || normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') {
+    return true
+  }
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = normalized.slice(7)
+    if (net.isIP(mapped) === 4) return mapped.startsWith('127.')
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped)
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16)
+      return hi >> 8 === 127
+    }
+    return false
+  }
+  return net.isIP(normalized) === 4 && normalized.startsWith('127.')
+}
+
+function resolveAllowedOrigins(allowedOrigins) {
+  if (allowedOrigins === undefined) return null
+  if (!Array.isArray(allowedOrigins)) {
+    throw new TypeError('allowedOrigins must be an array of origin strings')
+  }
+
+  const resolved = new Set()
+  for (const origin of allowedOrigins) {
+    if (typeof origin !== 'string' || origin.trim().length === 0) {
+      throw new TypeError(`Invalid origin in allowedOrigins: ${String(origin)}`)
+    }
+    const parsed = new URL(origin)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new TypeError(`Unsupported origin protocol in allowedOrigins: ${origin}`)
+    }
+    resolved.add(parsed.origin)
+  }
+
+  return resolved
+}
+
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token, 'utf8').digest()
+}
 
 class HttpRegistrationServer extends ReadyResource {
   constructor(registryService, opts = {}) {
@@ -29,6 +79,23 @@ class HttpRegistrationServer extends ReadyResource {
     this._logger = opts.logger || console
     this._maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
     this._allowedInterfaces = Array.from(resolveAllowedInterfaces(opts.allowedInterfaces))
+    this._allowedOrigins = resolveAllowedOrigins(opts.allowedOrigins)
+    this._allowUnauthenticatedLoopback = opts.allowUnauthenticatedLoopback === true
+
+    if (opts.authToken !== undefined) {
+      if (typeof opts.authToken !== 'string' || opts.authToken.trim().length === 0) {
+        throw new TypeError('HttpRegistrationServer authToken must be a non-empty string')
+      }
+      this._authTokenDigest = hashToken(opts.authToken)
+    } else {
+      if (!isLoopbackHost(this._host)) {
+        throw new TypeError(
+          'HttpRegistrationServer requires authToken when binding to a non-loopback host'
+        )
+      }
+      this._authTokenDigest = null
+    }
+
     this._server = null
   }
 
@@ -106,7 +173,75 @@ class HttpRegistrationServer extends ReadyResource {
     })
   }
 
+  _isOriginAllowed(req) {
+    const originHeader = req.headers.origin
+    if (originHeader === undefined) return true
+    if (typeof originHeader !== 'string' || originHeader === 'null') return false
+
+    let parsed
+    try {
+      parsed = new URL(originHeader)
+    } catch {
+      return false
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    if (this._allowedOrigins !== null) {
+      return this._allowedOrigins.has(parsed.origin)
+    }
+
+    const expectedPort = this.port
+    const originPort = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+    return (
+      parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname) && originPort === expectedPort
+    )
+  }
+
+  _isAuthorized(req) {
+    if (!this._authTokenDigest) {
+      return this._allowUnauthenticatedLoopback && isLoopbackHost(this._host)
+    }
+
+    const authHeader = req.headers.authorization
+    if (typeof authHeader !== 'string') return false
+
+    const match = /^Bearer\s+([^\s]+)$/i.exec(authHeader.trim())
+    if (!match) return false
+
+    const providedDigest = hashToken(match[1])
+    return crypto.timingSafeEqual(providedDigest, this._authTokenDigest)
+  }
+
   async _handleRegisterModel(req, res) {
+    if (!this._isOriginAllowed(req)) {
+      this._logger.warn(
+        { statusCode: 403, code: ERR_FORBIDDEN_ORIGIN },
+        'HttpRegistrationServer: rejected cross-origin request'
+      )
+      this._sendJson(res, 403, {
+        error: ERR_FORBIDDEN_ORIGIN,
+        message: 'Cross-origin model registration request is forbidden'
+      })
+      return
+    }
+
+    if (!this._isAuthorized(req)) {
+      this._logger.warn(
+        { statusCode: 401, code: ERR_UNAUTHORIZED },
+        'HttpRegistrationServer: rejected unauthorized request'
+      )
+      this._sendJson(
+        res,
+        401,
+        {
+          error: ERR_UNAUTHORIZED,
+          message: 'Valid Bearer authentication token is required'
+        },
+        { 'WWW-Authenticate': 'Bearer' }
+      )
+      return
+    }
+
     let payload
     try {
       payload = await this._readJsonBody(req)
