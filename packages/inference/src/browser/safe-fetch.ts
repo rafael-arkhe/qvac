@@ -5,7 +5,7 @@
 // rather than trusting whatever ETag the final (CDN) response exposes.
 import { Readable } from 'bare-stream'
 import Buffer from 'bare-buffer'
-import { isSecureDownloadUrl } from '@/utils/url-security'
+import { isLinkLocalOrMetadataHost, isSecureDownloadUrl } from '@/utils/url-security'
 import {
   DownloadCancelledError,
   InsecureModelSourceError,
@@ -21,7 +21,14 @@ import {
 
 export type { SafeFetchOptions, SafeFetchResponse }
 
+function assertNotLinkLocalOrMetadata(url: URL, original: string): void {
+  if (isLinkLocalOrMetadataHost(url.hostname)) {
+    throw new InsecureModelSourceError(original, 'link-local and cloud metadata hosts are blocked')
+  }
+}
+
 function assertSecure(url: URL, original: string): void {
+  assertNotLinkLocalOrMetadata(url, original)
   if (!isSecureDownloadUrl(url)) {
     throw new InsecureModelSourceError(
       original,
@@ -88,6 +95,7 @@ export async function safeFetch(
   } catch (error) {
     throw new InsecureModelSourceError(input, 'invalid URL', error)
   }
+  assertNotLinkLocalOrMetadata(url, input)
   if (enforceSecureTransport) assertSecure(url, input)
   if (options.signal?.aborted) throw new DownloadCancelledError()
 
@@ -119,6 +127,7 @@ export async function safeFetch(
 
   const finalUrl = new URL(response.url || url.href)
   try {
+    assertNotLinkLocalOrMetadata(finalUrl, input)
     if (enforceSecureTransport) assertSecure(finalUrl, input)
   } catch (error) {
     options.signal?.removeEventListener('abort', onAbort)

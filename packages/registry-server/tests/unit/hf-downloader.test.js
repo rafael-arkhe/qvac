@@ -203,18 +203,15 @@ test('HF download preserves invalid request arguments as programming errors', as
   }
 })
 
-test('HF download strips Authorization header on cross-origin 302 redirect', async (t) => {
-  const cdnHeaders = []
-  const originHeaders = []
-
+test('HF download strips Authorization header when redirected across origins', async (t) => {
+  const seenAuth = { origin: [], cdn: [] }
   const cdn = await createDownload(t, (req, res) => {
-    cdnHeaders.push(req.headers.authorization)
+    seenAuth.cdn.push(req.headers.authorization)
     res.writeHead(200, { 'Content-Length': payload.length, ETag: '"cdn-v1"' })
     res.end(payload)
   })
-
   const origin = await createDownload(t, (req, res) => {
-    originHeaders.push(req.headers.authorization)
+    seenAuth.origin.push(req.headers.authorization)
     res.writeHead(302, { Location: cdn.url })
     res.end()
   })
@@ -226,12 +223,12 @@ test('HF download strips Authorization header on cross-origin 302 redirect', asy
     logger
   })
 
-  t.alike(originHeaders, ['Bearer hf_secret_token_123'], 'initial origin receives Bearer token')
-  t.alike(cdnHeaders, [undefined], 'cross-origin redirect target does not receive Authorization')
+  t.alike(seenAuth.origin, ['Bearer hf_secret_token_123'], 'initial hop receives Bearer token')
+  t.alike(seenAuth.cdn, [undefined], 'cross-origin redirect strips Authorization header')
   t.alike(await fs.readFile(origin.localPath), payload)
 })
 
-test('HF download blocks HTTPS to HTTP downgrade redirect with ERR_INSECURE_REDIRECT', async (t) => {
+test('HF download blocks HTTPS to HTTP downgrade redirect without retrying', async (t) => {
   const storage = await createTempStorage(t)
   let fetchCalls = 0
   // lunte-disable-next-line require-await
@@ -253,51 +250,121 @@ test('HF download blocks HTTPS to HTTP downgrade redirect with ERR_INSECURE_REDI
     })
     t.fail('Expected HTTPS to HTTP downgrade to be rejected')
   } catch (err) {
-    t.is(err.code, 'ERR_INSECURE_REDIRECT', 'throws ERR_INSECURE_REDIRECT on protocol downgrade')
+    t.is(err.code, 'ERR_HTTPS_DOWNGRADE', 'throws ERR_HTTPS_DOWNGRADE on protocol downgrade')
   }
 
   t.is(fetchCalls, 1, 'downgraded redirect is never followed or retried')
 })
 
-test('HF download rejects link-local metadata IP 169.254.169.254 directly and via redirect', async (t) => {
-  const storage = await createTempStorage(t)
-
-  try {
-    await downloadHuggingFace({
-      url: 'http://169.254.169.254/latest/meta-data/iam/security-credentials/',
-      localPath: path.join(storage, 'metadata.gguf'),
-      logger
-    })
-    t.fail('Expected direct link-local metadata IP to be rejected')
-  } catch (err) {
-    t.is(err.code, 'ERR_INSECURE_REDIRECT', 'direct link-local IP throws ERR_INSECURE_REDIRECT')
-  }
-
-  let originRequests = 0
-  const origin = await createDownload(t, (req, res) => {
-    originRequests++
-    res.writeHead(302, {
-      Location: 'http://169.254.169.254/latest/meta-data/'
-    })
+test('HF download rejects plaintext non-loopback redirects without retrying', async (t) => {
+  let requests = 0
+  const fixture = await createDownload(t, (req, res) => {
+    requests++
+    res.writeHead(302, { Location: 'http://example.com/downgraded.gguf' })
     res.end()
   })
 
   try {
+    await downloadHuggingFace({ ...fixture, logger })
+    t.fail('Expected insecure redirect rejection')
+  } catch (err) {
+    t.ok(
+      err.code === 'ERR_INSECURE_URL' || err.code === 'ERR_HTTPS_DOWNGRADE',
+      `rejected with security error code (${err.code})`
+    )
+  }
+  t.is(requests, 1, 'security rejection is not retried')
+  await t.exception(fs.stat(fixture.localPath), /ENOENT/)
+})
+
+for (const [label, targetUrl] of [
+  ['AWS/GCP/Azure IPv4 metadata', 'http://169.254.169.254/latest/meta-data/'],
+  ['HTTPS IPv4 link-local', 'https://169.254.169.254/model.gguf'],
+  ['IPv6 link-local', 'https://[fe80::1]/model.gguf'],
+  ['IPv4-mapped IPv6 metadata', 'https://[::ffff:169.254.169.254]/model.gguf'],
+  ['GCP metadata hostname', 'https://metadata.google.internal/computeMetadata/v1/']
+]) {
+  test(`HF download blocks SSRF target (${label}) directly and via redirect without retrying`, async (t) => {
+    const storage = await createTempStorage(t)
+    try {
+      await downloadHuggingFace({
+        url: targetUrl,
+        localPath: path.join(storage, 'direct.gguf'),
+        logger
+      })
+      t.fail(`Expected SSRF rejection for ${targetUrl}`)
+    } catch (err) {
+      t.is(err.code, 'ERR_SSRF_BLOCKED', 'direct SSRF target rejected with ERR_SSRF_BLOCKED')
+    }
+
+    let redirectRequests = 0
+    const fixture = await createDownload(t, (req, res) => {
+      redirectRequests++
+      res.writeHead(302, { Location: targetUrl })
+      res.end()
+    })
+
+    try {
+      await downloadHuggingFace({ ...fixture, logger })
+      t.fail(`Expected redirect SSRF rejection for ${targetUrl}`)
+    } catch (err) {
+      t.is(err.code, 'ERR_SSRF_BLOCKED', 'redirect to SSRF target rejected with ERR_SSRF_BLOCKED')
+    }
+    t.is(redirectRequests, 1, 'SSRF redirect rejection is not retried')
+  })
+}
+
+test('HF download blocks DNS resolution to link-local metadata IP without retrying', async (t) => {
+  const storage = await createTempStorage(t)
+  const originalLookup = dns.lookup
+  let lookups = 0
+  dns.lookup = (hostname, options, callback) => {
+    if (hostname !== 'ssrf-rebinding.invalid') {
+      return originalLookup(hostname, options, callback)
+    }
+    lookups++
+    const cb = typeof options === 'function' ? options : callback
+    if (typeof options === 'object' && options?.all) {
+      process.nextTick(cb, null, [{ address: '169.254.169.254', family: 4 }])
+    } else {
+      process.nextTick(cb, null, '169.254.169.254', 4)
+    }
+  }
+
+  try {
     await downloadHuggingFace({
-      url: origin.url,
-      localPath: origin.localPath,
+      url: 'https://ssrf-rebinding.invalid/model.gguf',
+      localPath: path.join(storage, 'model.gguf'),
       logger
     })
-    t.fail('Expected redirect to 169.254.169.254 to be rejected')
+    t.fail('Expected DNS SSRF rejection')
   } catch (err) {
     t.is(
       err.code,
-      'ERR_INSECURE_REDIRECT',
-      'redirect to link-local IP throws ERR_INSECURE_REDIRECT'
+      'ERR_SSRF_BLOCKED',
+      'DNS resolution to metadata IP rejected with ERR_SSRF_BLOCKED'
     )
+  } finally {
+    dns.lookup = originalLookup
   }
+  t.is(lookups, 1, 'DNS SSRF failure is not retried')
+})
 
-  t.is(originRequests, 1, 'SSRF redirect is not retried')
+test('HF download rejects redirect loops past the maximum hop count without retrying', async (t) => {
+  let requests = 0
+  const fixture = await createDownload(t, (req, res) => {
+    requests++
+    res.writeHead(302, { Location: '/model.gguf' })
+    res.end()
+  })
+
+  try {
+    await downloadHuggingFace({ ...fixture, logger })
+    t.fail('Expected redirect loop rejection')
+  } catch (err) {
+    t.is(err.code, 'ERR_TOO_MANY_REDIRECTS')
+  }
+  t.ok(requests <= 21, 'stops after MAX_REDIRECTS hops without retrying the download')
 })
 
 async function createDownload(t, handler) {
