@@ -3,7 +3,10 @@
 const { z } = require('zod')
 const { baseModelFields } = require('./model-schema')
 const {
+  REGISTRY_PROTOCOL_ERROR_CODES,
   UNSAFE_ARTIFACT_EXTENSIONS,
+  findUnsafeArtifactExtension,
+  hasUnsafeArtifactExtension,
   modelProvenanceRecordSchema,
   allowedInterfacePolicySchema,
   canonicalFitMetadataSchema
@@ -18,6 +21,12 @@ const allowedInterfaceSchema = z.enum(ALLOWED_INTERFACES)
 const httpRegistrationPayloadSchema = z
   .object({
     ...baseModelFields,
+    source: baseModelFields.source.refine(
+      (value) => !hasUnsafeArtifactExtension(value),
+      (value) => ({
+        message: `source uses disallowed unsafe serialization format "${findUnsafeArtifactExtension(value)}"`
+      })
+    ),
     skipExisting: z.boolean().optional(),
     provenance: provenanceSchema,
     allowed_interface: allowedInterfaceSchema,
@@ -86,6 +95,30 @@ function validateHttpRegistrationPayload(payload, opts = {}) {
       code: 'ERR_INTERFACE_NOT_ALLOWED',
       message: `Interface "${payload.allowed_interface}" is not allowed for model registration`,
       issues: [`allowed_interface: Interface "${payload.allowed_interface}" is not allowed`]
+    }
+  }
+
+  const unsafeSourceExt = findUnsafeArtifactExtension(payload.source)
+  if (unsafeSourceExt) {
+    const message = `source uses disallowed unsafe serialization format "${unsafeSourceExt}"`
+    return {
+      ok: false,
+      statusCode: 400,
+      code: REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_ARTIFACT_FORMAT,
+      message,
+      issues: [`source: ${message}`]
+    }
+  }
+
+  const unsafeProvenanceExt = findUnsafeArtifactExtension(payload.provenance?.sourceUri)
+  if (unsafeProvenanceExt) {
+    const message = `provenance.sourceUri uses disallowed unsafe serialization format "${unsafeProvenanceExt}"`
+    return {
+      ok: false,
+      statusCode: 400,
+      code: REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_ARTIFACT_FORMAT,
+      message,
+      issues: [`provenance.sourceUri: ${message}`]
     }
   }
 
