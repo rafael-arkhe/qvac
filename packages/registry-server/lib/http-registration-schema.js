@@ -2,34 +2,36 @@
 
 const { z } = require('zod')
 const { baseModelFields } = require('./model-schema')
+const {
+  REGISTRY_PROTOCOL_ERROR_CODES,
+  UNSAFE_ARTIFACT_EXTENSIONS,
+  findUnsafeArtifactExtension,
+  hasUnsafeArtifactExtension,
+  modelProvenanceRecordSchema,
+  allowedInterfacePolicySchema,
+  canonicalFitMetadataSchema
+} = require('./registry-protocol')
 
 const ALLOWED_INTERFACES = Object.freeze(['http', 'rpc', 'sdk', 'cli', 'mcp', 'local'])
 
-const PROVENANCE_DIGEST_PATTERN = /^(sha256|blake3):[a-f0-9]{64}$/i
-
-const provenanceSchema = z
-  .object({
-    source: z.string().trim().min(1, 'provenance.source is required').max(512),
-    digest: z
-      .string()
-      .trim()
-      .regex(
-        PROVENANCE_DIGEST_PATTERN,
-        'provenance.digest must be a sha256:<64-hex> or blake3:<64-hex> digest'
-      ),
-    signature: z.string().trim().min(1).max(8192).optional(),
-    attestation: z.string().trim().min(1).max(8192).optional()
-  })
-  .strict()
+const provenanceSchema = modelProvenanceRecordSchema
 
 const allowedInterfaceSchema = z.enum(ALLOWED_INTERFACES)
 
 const httpRegistrationPayloadSchema = z
   .object({
     ...baseModelFields,
+    source: baseModelFields.source.refine(
+      (value) => !hasUnsafeArtifactExtension(value),
+      (value) => ({
+        message: `source uses disallowed unsafe serialization format "${findUnsafeArtifactExtension(value)}"`
+      })
+    ),
     skipExisting: z.boolean().optional(),
     provenance: provenanceSchema,
-    allowed_interface: allowedInterfaceSchema
+    allowed_interface: allowedInterfaceSchema,
+    allowedInterfacePolicy: allowedInterfacePolicySchema.optional(),
+    fitMetadata: canonicalFitMetadataSchema.optional()
   })
   .strict()
 
@@ -96,6 +98,30 @@ function validateHttpRegistrationPayload(payload, opts = {}) {
     }
   }
 
+  const unsafeSourceExt = findUnsafeArtifactExtension(payload.source)
+  if (unsafeSourceExt) {
+    const message = `source uses disallowed unsafe serialization format "${unsafeSourceExt}"`
+    return {
+      ok: false,
+      statusCode: 400,
+      code: REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_ARTIFACT_FORMAT,
+      message,
+      issues: [`source: ${message}`]
+    }
+  }
+
+  const unsafeProvenanceExt = findUnsafeArtifactExtension(payload.provenance?.sourceUri)
+  if (unsafeProvenanceExt) {
+    const message = `provenance.sourceUri uses disallowed unsafe serialization format "${unsafeProvenanceExt}"`
+    return {
+      ok: false,
+      statusCode: 400,
+      code: REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_ARTIFACT_FORMAT,
+      message,
+      issues: [`provenance.sourceUri: ${message}`]
+    }
+  }
+
   const parsed = httpRegistrationPayloadSchema.safeParse(payload)
   if (!parsed.success) {
     const issues = parsed.error.issues.map((issue) => {
@@ -120,7 +146,7 @@ function validateHttpRegistrationPayload(payload, opts = {}) {
 
 module.exports = {
   ALLOWED_INTERFACES,
-  PROVENANCE_DIGEST_PATTERN,
+  UNSAFE_ARTIFACT_EXTENSIONS,
   provenanceSchema,
   allowedInterfaceSchema,
   httpRegistrationPayloadSchema,
