@@ -47,7 +47,11 @@ import type {
   DuplexStreamHandler
 } from '@/handlers/types'
 
-import { modelProvenanceRegistry, type CanonicalizedModelRecord } from '@/registry-protocol'
+import {
+  assertSafeArtifactPath,
+  modelProvenanceRegistry,
+  type CanonicalizedModelRecord
+} from '@/registry-protocol'
 
 export {
   REGISTRY_PROTOCOL_VERSION,
@@ -55,6 +59,8 @@ export {
   UNSAFE_ARTIFACT_EXTENSIONS,
   REGISTRY_PROTOCOL_ERROR_CODES,
   RegistryProtocolError,
+  findUnsafeArtifactExtension,
+  assertSafeArtifactPath,
   canonicalizeMetadata,
   computeCanonicalMetadataDigest,
   validateModelProvenance,
@@ -74,7 +80,7 @@ export {
   type ModelRegistryProtocol
 } from '@/registry-protocol'
 
-let failClosedRegistryEnforcement = false
+let failClosedRegistryEnforcement = true
 
 export function setFailClosedRegistryEnforcement(enabled: boolean): void {
   failClosedRegistryEnforcement = enabled
@@ -88,6 +94,7 @@ export function enforceModelLoadWithProtocol(
   modelId: string,
   requestedInterface: string
 ): CanonicalizedModelRecord | null {
+  assertSafeArtifactPath(modelId, 'modelId')
   const normalizedInterface = normalizeModelType(requestedInterface)
   const hasRegistered =
     modelId.length > 0 && modelProvenanceRegistry.getModelRecord(modelId) !== null

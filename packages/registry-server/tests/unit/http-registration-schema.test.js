@@ -7,15 +7,17 @@ const {
   validateHttpRegistrationPayload
 } = require('../../lib/http-registration-schema')
 
-const VALID_DIGEST = 'sha256:' + 'a'.repeat(64)
+const VALID_SHA256 = 'a'.repeat(64)
 
 const VALID_HTTP_PAYLOAD = {
   source: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
   engine: '@qvac/llm-llamacpp',
   licenseId: 'Apache-2.0',
   provenance: {
-    source: 'https://huggingface.co/org/repo',
-    digest: VALID_DIGEST
+    sourceUri: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
+    artifactSha256: VALID_SHA256,
+    issuer: 'qvac-release-authority',
+    attestedAt: '2026-12-24T00:00:00Z'
   },
   allowed_interface: 'http'
 }
@@ -24,10 +26,13 @@ test('validateHttpRegistrationPayload accepts valid payload with provenance and 
   const result = validateHttpRegistrationPayload({
     ...VALID_HTTP_PAYLOAD,
     provenance: {
-      source: 'https://huggingface.co/org/repo',
-      digest: 'blake3:' + 'b'.repeat(64),
+      sourceUri: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
+      artifactSha256: 'b'.repeat(64),
+      issuer: 'qvac-release-authority',
+      attestedAt: '2026-12-24T00:00:00Z',
+      revision: 'abc123',
       signature: 'sig-v1-deadbeef',
-      attestation: 'https://attestation.example/bundle/1'
+      buildDigest: 'build-digest-1'
     },
     allowed_interface: 'sdk',
     skipExisting: true
@@ -35,7 +40,10 @@ test('validateHttpRegistrationPayload accepts valid payload with provenance and 
 
   t.ok(result.ok)
   t.is(result.data.allowed_interface, 'sdk')
-  t.is(result.data.provenance.source, 'https://huggingface.co/org/repo')
+  t.is(
+    result.data.provenance.sourceUri,
+    'https://huggingface.co/org/repo/resolve/abc123/model.gguf'
+  )
 })
 
 test('validateHttpRegistrationPayload rejects missing, null, or empty provenance with 403', (t) => {
@@ -58,8 +66,10 @@ test('validateHttpRegistrationPayload rejects malformed provenance fields with 4
   const badDigest = validateHttpRegistrationPayload({
     ...VALID_HTTP_PAYLOAD,
     provenance: {
-      source: 'https://huggingface.co/org/repo',
-      digest: 'md5:1234'
+      sourceUri: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
+      artifactSha256: 'md5:1234',
+      issuer: 'qvac-release-authority',
+      attestedAt: '2026-12-24T00:00:00Z'
     }
   })
   t.absent(badDigest.ok)
@@ -69,8 +79,10 @@ test('validateHttpRegistrationPayload rejects malformed provenance fields with 4
   const emptySource = validateHttpRegistrationPayload({
     ...VALID_HTTP_PAYLOAD,
     provenance: {
-      source: '   ',
-      digest: VALID_DIGEST
+      sourceUri: '',
+      artifactSha256: VALID_SHA256,
+      issuer: 'qvac-release-authority',
+      attestedAt: '2026-12-24T00:00:00Z'
     }
   })
   t.absent(emptySource.ok)
@@ -79,8 +91,10 @@ test('validateHttpRegistrationPayload rejects malformed provenance fields with 4
   const unknownField = validateHttpRegistrationPayload({
     ...VALID_HTTP_PAYLOAD,
     provenance: {
-      source: 'https://huggingface.co/org/repo',
-      digest: VALID_DIGEST,
+      sourceUri: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
+      artifactSha256: VALID_SHA256,
+      issuer: 'qvac-release-authority',
+      attestedAt: '2026-12-24T00:00:00Z',
       extra: 'nope'
     }
   })

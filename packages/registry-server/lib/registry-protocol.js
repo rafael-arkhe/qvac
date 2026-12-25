@@ -37,6 +37,25 @@ class RegistryProtocolError extends TypeError {
   }
 }
 
+function findUnsafeArtifactExtension(uriOrPath) {
+  if (typeof uriOrPath !== 'string') return null
+  const stripped = uriOrPath.trim().split(/[?#]/)[0].toLowerCase()
+  for (const ext of UNSAFE_ARTIFACT_EXTENSIONS) {
+    if (stripped.endsWith(ext)) return ext
+  }
+  return null
+}
+
+function assertSafeArtifactPath(uriOrPath, fieldName = 'artifact') {
+  const unsafeExt = findUnsafeArtifactExtension(uriOrPath)
+  if (unsafeExt !== null) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_MODEL_FORMAT,
+      `UNSAFE_MODEL_FORMAT: ${fieldName} "${uriOrPath}" uses disallowed serialization extension "${unsafeExt}"`
+    )
+  }
+}
+
 /**
  * @typedef {Object} ModelProvenanceRecord
  * @property {string} sourceUri
@@ -75,7 +94,13 @@ const allowedInterfaceIdentifierSchema = z
 
 const modelProvenanceRecordSchema = z
   .object({
-    sourceUri: z.string().min(1, 'provenance.sourceUri is required'),
+    sourceUri: z
+      .string()
+      .min(1, 'provenance.sourceUri is required')
+      .refine((value) => findUnsafeArtifactExtension(value) === null, {
+        message:
+          'UNSAFE_MODEL_FORMAT: provenance.sourceUri uses a disallowed serialization extension'
+      }),
     artifactSha256: z
       .string()
       .regex(SHA256_HEX_RE, 'provenance.artifactSha256 must be a 64-character hex SHA-256 digest'),
@@ -238,6 +263,9 @@ function validateModelProvenance(provenance) {
       REGISTRY_PROTOCOL_ERROR_CODES.PROVENANCE_REQUIRED,
       'Model provenance record is required (fail-closed)'
     )
+  }
+  if (typeof provenance === 'object' && !Array.isArray(provenance)) {
+    assertSafeArtifactPath(provenance.sourceUri, 'provenance.sourceUri')
   }
   const parsed = modelProvenanceRecordSchema.safeParse(provenance)
   if (!parsed.success) {
@@ -403,6 +431,11 @@ function createRegistryProtocol() {
         )
       }
 
+      assertSafeArtifactPath(record.modelId, 'modelId')
+      if (typeof record.source === 'string') {
+        assertSafeArtifactPath(record.source, 'source')
+      }
+
       const provenance = validateModelProvenance(record.provenance)
       const allowedInterface = validateAllowedInterface(
         record.allowed_interface,
@@ -434,12 +467,16 @@ function createRegistryProtocol() {
       return canonicalized
     },
     assertLoadAllowed(modelId, requestedInterface) {
+      assertSafeArtifactPath(modelId, 'modelId')
       const entry = records.get(modelId)
       if (!entry) {
         throw new RegistryProtocolError(
           REGISTRY_PROTOCOL_ERROR_CODES.MODEL_NOT_REGISTERED,
           `Model "${modelId}" is not registered with verified provenance`
         )
+      }
+      if (typeof entry.record.source === 'string') {
+        assertSafeArtifactPath(entry.record.source, 'source')
       }
       validateModelProvenance(entry.record.provenance)
       validateAllowedInterface(
@@ -460,6 +497,9 @@ function createRegistryProtocol() {
 const failClosedAddModelRequestSchema = z
   .object({
     ...baseModelFields,
+    source: baseModelFields.source.refine((value) => findUnsafeArtifactExtension(value) === null, {
+      message: 'UNSAFE_MODEL_FORMAT: source uses a disallowed serialization extension'
+    }),
     provenance: modelProvenanceRecordSchema,
     allowed_interface: allowedInterfaceIdentifierSchema,
     allowedInterfacePolicy: allowedInterfacePolicySchema.optional(),
@@ -476,6 +516,8 @@ module.exports = {
   SHA256_HEX_RE,
   INTERFACE_ID_RE,
   RegistryProtocolError,
+  findUnsafeArtifactExtension,
+  assertSafeArtifactPath,
   allowedInterfaceIdentifierSchema,
   modelProvenanceRecordSchema,
   allowedInterfacePolicySchema,

@@ -4,7 +4,7 @@ const test = require('brittle')
 const crypto = require('crypto')
 const http = require('http')
 const HttpRegistrationServer = require('../../lib/http-registration-server')
-const { addModelRequestSchema } = require('../../lib/model-schema')
+const { failClosedAddModelRequestSchema } = require('../../lib/registry-protocol')
 
 const noopLogger = {
   info() {},
@@ -17,15 +17,17 @@ const TEST_AUTH_TOKEN = 'test-registry-bearer-token-32bytes'
 const TEST_HMAC_SECRET = 'test-registry-hmac-secret-32bytes'
 const AUTH_HEADERS = { Authorization: `Bearer ${TEST_AUTH_TOKEN}` }
 
-const VALID_DIGEST = 'sha256:' + 'a'.repeat(64)
+const VALID_SHA256 = 'a'.repeat(64)
 
 const VALID_PAYLOAD = {
   source: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
   engine: '@qvac/llm-llamacpp',
   licenseId: 'Apache-2.0',
   provenance: {
-    source: 'https://huggingface.co/org/repo',
-    digest: VALID_DIGEST
+    sourceUri: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
+    artifactSha256: VALID_SHA256,
+    issuer: 'qvac-release-authority',
+    attestedAt: '2026-12-24T00:00:00Z'
   },
   allowed_interface: 'http'
 }
@@ -37,9 +39,9 @@ function createStubRegistryService() {
     // lunte-disable-next-line require-await
     async addModel(modelEntry, opts) {
       calls.push({ modelEntry, opts })
-      // Mirror RegistryService._validateAddModelRequest so leaking HTTP-only
-      // fields into addModel would fail loudly.
-      addModelRequestSchema.parse(modelEntry)
+      // Mirror RegistryService._validateAddModelRequest with requireProvenance=true
+      // so missing or malformed provenance / allowed_interface fails loudly.
+      failClosedAddModelRequestSchema.parse(modelEntry)
       return {
         path: 'hf/org/repo/model.gguf',
         source: 'hf'
@@ -401,8 +403,10 @@ test('HTTP POST /models rejects malformed provenance and missing allowed_interfa
       {
         ...VALID_PAYLOAD,
         provenance: {
-          source: 'https://huggingface.co/org/repo',
-          digest: 'invalid-digest'
+          sourceUri: 'https://huggingface.co/org/repo/resolve/abc123/model.gguf',
+          artifactSha256: 'invalid-digest',
+          issuer: 'qvac-release-authority',
+          attestedAt: '2026-12-24T00:00:00Z'
         }
       },
       AUTH_HEADERS
@@ -472,7 +476,7 @@ test('HTTP POST /models rejects disallowed allowed_interface with 403', async (t
   }
 })
 
-test('HTTP POST /models accepts valid payload and isolates provenance/allowed_interface at HTTP layer', async (t) => {
+test('HTTP POST /models accepts valid payload and forwards provenance/allowed_interface to RegistryService.addModel', async (t) => {
   const service = createStubRegistryService()
   const server = new HttpRegistrationServer(service, {
     port: 0,
@@ -497,17 +501,19 @@ test('HTTP POST /models accepts valid payload and isolates provenance/allowed_in
     t.is(res.json.success, true)
     t.is(res.json.model.path, 'hf/org/repo/model.gguf')
     t.is(res.json.allowed_interface, 'http')
-    t.is(res.json.provenance.digest, VALID_DIGEST)
+    t.is(res.json.provenance.artifactSha256, VALID_SHA256)
 
     t.is(service.calls.length, 1, 'addModel called exactly once')
     t.is(service.calls[0].opts.skipExisting, true)
-    t.absent(
-      Object.hasOwn(service.calls[0].modelEntry, 'provenance'),
-      'provenance is not leaked to RegistryService.addModel'
+    t.alike(
+      service.calls[0].modelEntry.provenance,
+      VALID_PAYLOAD.provenance,
+      'provenance is forwarded intact to RegistryService.addModel'
     )
-    t.absent(
-      Object.hasOwn(service.calls[0].modelEntry, 'allowed_interface'),
-      'allowed_interface is not leaked to RegistryService.addModel'
+    t.is(
+      service.calls[0].modelEntry.allowed_interface,
+      'http',
+      'allowed_interface is forwarded intact to RegistryService.addModel'
     )
   } finally {
     await server.close()
