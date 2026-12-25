@@ -11,17 +11,58 @@ function normalizePath(value) {
   return value.replace(/^\/+/, '')
 }
 
+function hasControlChars(value) {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+function isSafeFilenameSegment(value) {
+  if (typeof value !== 'string' || value.length === 0) return false
+  if (value === '.' || value === '..') return false
+  if (value.includes('/') || value.includes('\\')) return false
+  if (hasControlChars(value)) return false
+  return true
+}
+
+function validateSafeFilename(filename, source, { checkDecoded = false } = {}) {
+  if (!isSafeFilenameSegment(filename)) {
+    throw new TypeError(`Invalid filename in source URL: ${source}`)
+  }
+
+  if (checkDecoded) {
+    let decoded
+    try {
+      decoded = decodeURIComponent(filename)
+    } catch {
+      throw new TypeError(`Invalid filename in source URL: ${source}`)
+    }
+    if (!isSafeFilenameSegment(decoded)) {
+      throw new TypeError(`Invalid filename in source URL: ${source}`)
+    }
+  }
+
+  return filename
+}
+
 function parseCanonicalSource(source) {
   const trimmed = ensureUrl(source)
+
+  if (hasControlChars(trimmed)) {
+    throw new TypeError(`Invalid filename in source URL: ${trimmed}`)
+  }
 
   if (trimmed.startsWith('s3://')) {
     const url = new URL(trimmed)
     const bucket = url.hostname || null
     const key = normalizePath(url.pathname)
+    const filename = validateSafeFilename(key.split('/').pop(), trimmed, { checkDecoded: true })
     return {
       canonicalUrl: trimmed,
       path: key,
-      filename: key.split('/').pop(),
+      filename,
       protocol: 's3',
       bucket,
       key
@@ -34,10 +75,11 @@ function parseCanonicalSource(source) {
   const decodedPathname = decodeURIComponent(pathname)
 
   if (url.protocol === 'https:' && url.hostname === 'huggingface.co') {
+    const filename = validateSafeFilename(decodedPathname.split('/').pop(), trimmed)
     return {
       canonicalUrl: trimmed,
       path: decodedPathname,
-      filename: decodedPathname.split('/').pop(),
+      filename,
       protocol: 'hf'
     }
   }
