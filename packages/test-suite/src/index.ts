@@ -37,7 +37,6 @@ export { expectationSchema } from './schemas/expectations.js'
 export {
   ABLATION_MANIFEST_SCHEMA_VERSION,
   DEFAULT_MIN_SEEDS,
-  epistemicStatusSchema,
   ablationHooksSchema,
   ablationRegimeResultSchema,
   ablationComparisonSchema,
@@ -45,7 +44,6 @@ export {
   ablationManifestSchema
 } from './schemas/ablation-manifest.js'
 export type {
-  EpistemicStatus,
   AblationHooks,
   AblatableRunner,
   AblationRegimeResult,
