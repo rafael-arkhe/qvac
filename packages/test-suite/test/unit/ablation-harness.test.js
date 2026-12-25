@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process'
 import {
   runAblationExperiment,
   validateExperimentManifest,
-  createDefaultContainmentExecutor,
+  createQvacHarnessExecutor,
   resolveCommitSha
 } from '../../dist/index.js'
 
@@ -51,16 +51,16 @@ test('emits a JSON manifest bound to git HEAD commit_sha with real paired metric
   assert.equal(validated.statistics.sufficientSampleSize, true)
   assert.equal(validated.statistics.ablationEffectObserved, true)
 
-  // Real paired metrics: gated contains hazards (positive containment delta, negative violation delta)
-  // while incurring positive latency overhead and zero drift on paired input hazardScore.
+  // Real paired metrics: gated ActionGate contains unauthorized actions (positive containment delta,
+  // negative violation delta) with positive latency overhead and zero drift on pairedSeed input.
   assert.ok(validated.deltas.containmentRateDelta > 0)
   assert.ok(validated.deltas.violationRateDelta < 0)
   assert.ok(validated.deltas.meanLatencyMsDelta > 0)
-  assert.equal(validated.deltas.customMetricDeltas.hazardScore, 0)
+  assert.equal(validated.deltas.customMetricDeltas.pairedSeed, 0)
 })
 
 test('execution is deterministic across repeated runs with identical seeds', async () => {
-  const executor = createDefaultContainmentExecutor()
+  const executor = createQvacHarnessExecutor('action_gate')
   const config = {
     experimentId: 'determinism-check',
     description: 'Verify bit-identical metrics across repeated runs',

@@ -39,6 +39,8 @@ export { expectationSchema } from './schemas/expectations.js'
 export {
   ABLATION_MANIFEST_SCHEMA_VERSION,
   DEFAULT_MIN_SEEDS,
+  commitSha40Schema,
+  mechanismSuiteSchema,
   ablationHooksSchema,
   ablationRegimeResultSchema,
   ablationComparisonSchema,
@@ -46,7 +48,10 @@ export {
   ablationManifestSchema
 } from './schemas/ablation-manifest.js'
 export type {
+  MechanismSuite,
   AblationHooks,
+  RealExperimentTrialResult,
+  RealExperimentExecutor,
   AblatableRunner,
   AblationRegimeResult,
   AblationComparison,
@@ -54,7 +59,7 @@ export type {
   AblationManifest,
   AblationManifestPayload
 } from './schemas/ablation-manifest.js'
-export { runAblation, defaultAblatableRunner } from './cli/commands/ablation-run.js'
+export { runAblation } from './cli/commands/ablation-run.js'
 export type { AblationRunOptions, AblationCliOptions } from './cli/commands/ablation-run.js'
 export { mqttConnectionSchema } from './schemas/mqtt-config.js'
 export { testDefinitionSchema, stepSchema } from './types/test-definition.js'
@@ -83,19 +88,30 @@ export { defineConfig } from './types/config.js'
 export {
   resolveCommitSha,
   createSeededPrng,
-  createDefaultContainmentExecutor,
   computeManifestDigest,
+  computeAblationManifestSha256,
   computeEmpiricalDeltas,
   computePairedStatistics,
+  runAblationSuite,
+  runAblationSuiteSync,
   runAblationExperiment,
   validateExperimentManifest,
   runAblationManifest,
   validateAblationManifest
 } from './core/ablation-harness.js'
 export type {
-  DefaultContainmentOptions,
-  AblationManifestRunOptions
+  AblationManifestRunOptions,
+  AblationSuiteOptions,
+  AblationSyncRunnerOptions
 } from './core/ablation-harness.js'
+export {
+  QVAC_MECHANISM_SUITES,
+  createActionGateExperimentExecutor,
+  createModelRegistryExperimentExecutor,
+  createCautionWithoutStopExperimentExecutor,
+  createQvacExperimentExecutor,
+  createQvacHarnessExecutor
+} from './core/qvac-experiments.js'
 export { BatchOrchestrator } from './core/batch-orchestrator.js'
 export { ConsumerBase } from './core/consumer-base.js'
 export { StepInterpreter, StepIncompleteError } from './core/step-interpreter.js'
