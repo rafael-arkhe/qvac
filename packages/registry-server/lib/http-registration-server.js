@@ -12,6 +12,9 @@ const DEFAULT_PORT = 9211
 const DEFAULT_HOST = '127.0.0.1'
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024
 
+const ERR_UNAUTHORIZED = 'ERR_UNAUTHORIZED'
+const ERR_FORBIDDEN_ORIGIN = 'ERR_FORBIDDEN_ORIGIN'
+
 class HttpRegistrationServer extends ReadyResource {
   constructor(registryService, opts = {}) {
     super()
@@ -231,5 +234,7 @@ class HttpRegistrationServer extends ReadyResource {
 }
 
 HttpRegistrationServer.ALLOWED_INTERFACES = ALLOWED_INTERFACES
+HttpRegistrationServer.ERR_UNAUTHORIZED = ERR_UNAUTHORIZED
+HttpRegistrationServer.ERR_FORBIDDEN_ORIGIN = ERR_FORBIDDEN_ORIGIN
 
 module.exports = HttpRegistrationServer

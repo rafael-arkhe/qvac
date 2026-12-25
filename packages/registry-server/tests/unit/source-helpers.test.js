@@ -138,3 +138,37 @@ test('parseCanonicalSource - throws on empty/invalid input', async (t) => {
     t.ok(err.message.includes('must be a non-empty string'), 'throws on number')
   }
 })
+
+// lunte-disable-next-line require-await
+test('parseCanonicalSource - rejects unsafe filenames (., .., backslash, control chars)', async (t) => {
+  const unsafeSources = [
+    's3://my-bucket/path/.',
+    's3://my-bucket/path/..',
+    's3://my-bucket/path/%2e',
+    's3://my-bucket/path/%2e%2e',
+    's3://my-bucket/path/foo\\bar.gguf',
+    's3://my-bucket/path/foo%5cbar.gguf',
+    's3://my-bucket/path/model\x00.gguf',
+    's3://my-bucket/path/model%00.gguf',
+    's3://my-bucket/path/model\n.gguf',
+    'https://huggingface.co/org/repo/resolve/main/.',
+    'https://huggingface.co/org/repo/resolve/main/..',
+    'https://huggingface.co/org/repo/resolve/main/%2e',
+    'https://huggingface.co/org/repo/resolve/main/%2e%2e',
+    'https://huggingface.co/org/repo/resolve/main/..%5cevil.gguf',
+    'https://huggingface.co/org/repo/resolve/main/model%00.gguf',
+    'https://huggingface.co/org/repo/resolve/main/model%0a.gguf'
+  ]
+
+  for (const source of unsafeSources) {
+    try {
+      parseCanonicalSource(source)
+      t.fail(`should reject unsafe source filename: ${JSON.stringify(source)}`)
+    } catch (err) {
+      t.ok(
+        /Invalid filename/i.test(err.message),
+        `rejects unsafe source filename: ${JSON.stringify(source)}`
+      )
+    }
+  }
+})

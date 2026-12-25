@@ -7,8 +7,10 @@ const { pipeline } = require('stream/promises')
 const { Agent, fetch, Request } = require('undici')
 
 const MAX_ATTEMPTS = 3
+const MAX_REDIRECTS = 5
 const BACKOFF_MS = 3000
 const PROGRESS_INTERVAL_MS = 30000
+const ERR_INSECURE_REDIRECT = 'ERR_INSECURE_REDIRECT'
 const TRANSIENT_CODES = new Set([
   'ECONNRESET',
   'ECONNREFUSED',
@@ -223,4 +225,9 @@ function parseSize(value) {
   return size
 }
 
-module.exports = { downloadHuggingFace, isTransientHfDownloadError }
+module.exports = {
+  downloadHuggingFace,
+  isTransientHfDownloadError,
+  ERR_INSECURE_REDIRECT,
+  MAX_REDIRECTS
+}

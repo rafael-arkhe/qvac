@@ -203,6 +203,103 @@ test('HF download preserves invalid request arguments as programming errors', as
   }
 })
 
+test('HF download strips Authorization header on cross-origin 302 redirect', async (t) => {
+  const cdnHeaders = []
+  const originHeaders = []
+
+  const cdn = await createDownload(t, (req, res) => {
+    cdnHeaders.push(req.headers.authorization)
+    res.writeHead(200, { 'Content-Length': payload.length, ETag: '"cdn-v1"' })
+    res.end(payload)
+  })
+
+  const origin = await createDownload(t, (req, res) => {
+    originHeaders.push(req.headers.authorization)
+    res.writeHead(302, { Location: cdn.url })
+    res.end()
+  })
+
+  await downloadHuggingFace({
+    url: origin.url,
+    localPath: origin.localPath,
+    accessToken: 'hf_secret_token_123',
+    logger
+  })
+
+  t.alike(originHeaders, ['Bearer hf_secret_token_123'], 'initial origin receives Bearer token')
+  t.alike(cdnHeaders, [undefined], 'cross-origin redirect target does not receive Authorization')
+  t.alike(await fs.readFile(origin.localPath), payload)
+})
+
+test('HF download blocks HTTPS to HTTP downgrade redirect with ERR_INSECURE_REDIRECT', async (t) => {
+  const storage = await createTempStorage(t)
+  let fetchCalls = 0
+  // lunte-disable-next-line require-await
+  const stubFetch = async () => {
+    fetchCalls++
+    return new Response(null, {
+      status: 302,
+      headers: { Location: 'http://cdn.huggingface.co/model.gguf' }
+    })
+  }
+
+  try {
+    await downloadHuggingFace({
+      url: 'https://huggingface.co/org/repo/resolve/main/model.gguf',
+      localPath: path.join(storage, 'model.gguf'),
+      accessToken: 'hf_secret_token_123',
+      logger,
+      fetch: stubFetch
+    })
+    t.fail('Expected HTTPS to HTTP downgrade to be rejected')
+  } catch (err) {
+    t.is(err.code, 'ERR_INSECURE_REDIRECT', 'throws ERR_INSECURE_REDIRECT on protocol downgrade')
+  }
+
+  t.is(fetchCalls, 1, 'downgraded redirect is never followed or retried')
+})
+
+test('HF download rejects link-local metadata IP 169.254.169.254 directly and via redirect', async (t) => {
+  const storage = await createTempStorage(t)
+
+  try {
+    await downloadHuggingFace({
+      url: 'http://169.254.169.254/latest/meta-data/iam/security-credentials/',
+      localPath: path.join(storage, 'metadata.gguf'),
+      logger
+    })
+    t.fail('Expected direct link-local metadata IP to be rejected')
+  } catch (err) {
+    t.is(err.code, 'ERR_INSECURE_REDIRECT', 'direct link-local IP throws ERR_INSECURE_REDIRECT')
+  }
+
+  let originRequests = 0
+  const origin = await createDownload(t, (req, res) => {
+    originRequests++
+    res.writeHead(302, {
+      Location: 'http://169.254.169.254/latest/meta-data/'
+    })
+    res.end()
+  })
+
+  try {
+    await downloadHuggingFace({
+      url: origin.url,
+      localPath: origin.localPath,
+      logger
+    })
+    t.fail('Expected redirect to 169.254.169.254 to be rejected')
+  } catch (err) {
+    t.is(
+      err.code,
+      'ERR_INSECURE_REDIRECT',
+      'redirect to link-local IP throws ERR_INSECURE_REDIRECT'
+    )
+  }
+
+  t.is(originRequests, 1, 'SSRF redirect is not retried')
+})
+
 async function createDownload(t, handler) {
   const storage = await createTempStorage(t)
   const server = http.createServer(handler)
