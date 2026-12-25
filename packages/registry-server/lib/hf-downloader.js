@@ -4,7 +4,12 @@ const fs = require('fs')
 const { Readable } = require('stream')
 const { ReadableStream } = require('stream/web')
 const { pipeline } = require('stream/promises')
-const { SAFE_FETCH_ERROR_CODES, createSafeDispatcher, safeFetch } = require('./safe-fetch')
+const {
+  MAX_REDIRECTS,
+  SAFE_FETCH_ERROR_CODES,
+  createSafeDispatcher,
+  safeFetch
+} = require('./safe-fetch')
 
 const SECURITY_ERROR_CODES = new Set(Object.values(SAFE_FETCH_ERROR_CODES))
 
@@ -24,7 +29,9 @@ const TRANSIENT_CODES = new Set([
 
 function isTransientHfDownloadError(err) {
   if (!err) return false
-  if (SECURITY_ERROR_CODES.has(err.code)) return false
+  if (SECURITY_ERROR_CODES.has(err.code) || SECURITY_ERROR_CODES.has(err.cause?.code)) {
+    return false
+  }
   if (typeof err.statusCode === 'number') {
     return err.statusCode === 429 || err.statusCode >= 500
   }
@@ -33,7 +40,7 @@ function isTransientHfDownloadError(err) {
   return message.includes('terminated') || message.includes('socket hang up')
 }
 
-async function downloadHuggingFace({ url, localPath, accessToken, logger }) {
+async function downloadHuggingFace({ url, localPath, accessToken, logger, fetch: fetchImpl }) {
   // Keep sockets local to this ingest; a parked connection from an earlier
   // download can have been silently closed by the CDN.
   const dispatcher = createSafeDispatcher({
@@ -78,7 +85,7 @@ async function downloadHuggingFace({ url, localPath, accessToken, logger }) {
         // Delegate redirect handling, credential stripping, HTTPS->HTTP
         // downgrade blocking, and SSRF protection to the shared safeFetch.
         try {
-          const result = await safeFetch(url, { headers, dispatcher })
+          const result = await safeFetch(url, { headers, dispatcher, fetch: fetchImpl })
           response = result.response
         } catch (err) {
           if (err instanceof TypeError && err.cause?.code === 'ERR_INVALID_URL') {
@@ -193,6 +200,8 @@ async function downloadHuggingFace({ url, localPath, accessToken, logger }) {
 }
 
 function downloadFailure(cause) {
+  if (SECURITY_ERROR_CODES.has(cause?.code)) return cause
+  if (SECURITY_ERROR_CODES.has(cause?.cause?.code)) return cause.cause
   // RPC treats TypeError as fatal, including Undici's operational failures.
   const failure = new Error('HuggingFace download failed', { cause })
   failure.code = cause.code || cause.cause?.code
@@ -233,4 +242,9 @@ function parseSize(value) {
   return size
 }
 
-module.exports = { downloadHuggingFace, isTransientHfDownloadError }
+module.exports = {
+  downloadHuggingFace,
+  isTransientHfDownloadError,
+  SAFE_FETCH_ERROR_CODES,
+  MAX_REDIRECTS
+}

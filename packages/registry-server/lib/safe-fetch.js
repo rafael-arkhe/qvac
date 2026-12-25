@@ -115,12 +115,15 @@ function isPrivateOrReservedIp(ip) {
     if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12 RFC1918
     if (a === 192 && b === 168) return true // 192.168.0.0/16 RFC1918
     if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10 CGNAT
+    if (a >= 224) return true // 224.0.0.0/4 multicast & reserved
     return false
   }
 
   if (h === '::' || h === '0:0:0:0:0:0:0:0') return true
   // IPv6 ULA fc00::/7 (fc00..fdff)
   if (/^f[cd][0-9a-f]{2}:/.test(h)) return true
+  // IPv6 multicast ff00::/8
+  if (/^ff[0-9a-f]{2}:/.test(h)) return true
 
   return false
 }
@@ -289,6 +292,7 @@ async function safeFetch(input, opts = {}) {
   const method = opts.method ?? 'GET'
   const headers = { ...(opts.headers ?? {}) }
   const maxRedirects = opts.maxRedirects ?? MAX_REDIRECTS
+  const fetchImpl = opts.fetch ?? fetch
   const policy = {
     enforceSecureTransport: opts.enforceSecureTransport ?? true,
     allowLoopbackHttp: opts.allowLoopbackHttp ?? true,
@@ -311,7 +315,7 @@ async function safeFetch(input, opts = {}) {
 
       let response
       try {
-        response = await fetch(request, {
+        response = await fetchImpl(request, {
           dispatcher,
           redirect: 'manual',
           signal: opts.signal

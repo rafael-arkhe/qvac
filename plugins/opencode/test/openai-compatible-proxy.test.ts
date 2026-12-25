@@ -9,6 +9,7 @@ import { test } from 'node:test'
 
 import type { HostLogger } from '../src/host-logger.ts'
 import {
+  DEFAULT_MAX_REQUEST_BODY_BYTES,
   startOpenAICompatibleProxy,
   verifyOpenCodeActionReceipt,
   type ActionReceipt,
@@ -649,6 +650,40 @@ test('proxy flushes final partial think-tag text before SSE done', async () => {
   }
 })
 
+function postChunked(port: number, path: string, chunks: string[]): Promise<TestResponse> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'transfer-encoding': 'chunked',
+          authorization: `Bearer ${PROXY_TOKEN}`
+        }
+      },
+      (res) => {
+        const out: Buffer[] = []
+        res.on('data', (chunk: Buffer) => out.push(chunk))
+        res.on('end', () => {
+          req.destroy()
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(out).toString('utf8'),
+            headers: res.headers
+          })
+        })
+        res.on('error', reject)
+      }
+    )
+    req.on('error', () => {})
+    for (const chunk of chunks) req.write(chunk)
+    req.end()
+  })
+}
+
 test('proxy emits a verifiable allow ActionReceipt and receipt hash header for permitted requests', async () => {
   const receipts: ActionReceipt[] = []
   const upstreamServer = await startServer((_req, res) => {
@@ -749,82 +784,120 @@ test('proxy ActionGate fails closed on invalid context headers with a verifiable
   }
 })
 
+test('proxy rejects invalid maxRequestBodyBytes configuration on startup', async () => {
+  assert.ok(DEFAULT_MAX_REQUEST_BODY_BYTES > 0)
+  for (const invalid of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+    await assert.rejects(
+      async () => {
+        const proxy = await startProxy({ maxRequestBodyBytes: invalid })
+        await proxy.close()
+      },
+      RangeError,
+      `expected RangeError for maxRequestBodyBytes=${String(invalid)}`
+    )
+  }
+})
+
 test(
-  'proxy rejects requests with Content-Length exceeding maxRequestBodyBytes with 413 without touching upstream',
+  'proxy rejects oversized Content-Length requests with 413 before reading the body or reaching upstream',
   { timeout: 5_000 },
   async () => {
-    let getUpstreamCalls = 0
+    let upstreamHits = 0
+    const upstreamServer = await startServer((_req, res) => {
+      upstreamHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
     const proxy = await startProxy({
-      maxRequestBodyBytes: 128,
-      getUpstream: () => {
-        getUpstreamCalls += 1
-        return { hostname: '127.0.0.1', port: '1' }
-      }
+      getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstreamServer.port) }),
+      maxRequestBodyBytes: 64
     })
     try {
-      const res = await postJson(proxy.port, '/v1/chat/completions', {
-        messages: [{ role: 'user', content: 'x'.repeat(512) }]
-      })
+      const res = await postUnfinishedBody(
+        proxy.port,
+        '/v1/chat/completions',
+        `Bearer ${PROXY_TOKEN}`
+      )
       assert.equal(res.statusCode, 413)
-      assert.match(res.body, /payload_too_large/)
-      assert.equal(getUpstreamCalls, 0)
+      const parsed = JSON.parse(res.body) as {
+        error: { type: string; code: string; message: string }
+      }
+      assert.equal(parsed.error.type, 'invalid_request_error')
+      assert.equal(parsed.error.code, 'payload_too_large')
+      assert.equal(upstreamHits, 0)
     } finally {
       await proxy.close()
+      await upstreamServer.close()
     }
   }
 )
 
-test(
-  'proxy aborts chunked request body exceeding maxRequestBodyBytes with 413 without touching upstream',
-  { timeout: 5_000 },
-  async () => {
-    let getUpstreamCalls = 0
-    const proxy = await startProxy({
-      maxRequestBodyBytes: 128,
-      getUpstream: () => {
-        getUpstreamCalls += 1
-        return { hostname: '127.0.0.1', port: '1' }
-      }
-    })
-    try {
-      const res = await new Promise<TestResponse>((resolve, reject) => {
-        const req = httpRequest(
-          {
-            hostname: '127.0.0.1',
-            port: proxy.port,
-            path: '/v1/chat/completions',
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              'transfer-encoding': 'chunked',
-              authorization: `Bearer ${PROXY_TOKEN}`
-            }
-          },
-          (response) => {
-            const chunks: Buffer[] = []
-            response.on('data', (chunk: Buffer) => chunks.push(chunk))
-            response.on('end', () => {
-              req.destroy()
-              resolve({
-                statusCode: response.statusCode ?? 0,
-                body: Buffer.concat(chunks).toString('utf8'),
-                headers: response.headers
-              })
-            })
-            response.on('error', reject)
-          }
-        )
-        req.on('error', () => {})
-        req.write('{"messages":[{"role":"user","content":"')
-        req.write('a'.repeat(256))
-        req.write('"}]}')
-        req.end()
-      })
-      assert.equal(res.statusCode, 413)
-      assert.match(res.body, /payload_too_large/)
-      assert.equal(getUpstreamCalls, 0)
-    } finally {
-      await proxy.close()
-    }
+test('proxy rejects oversized chunked requests with 413 without reaching upstream', async () => {
+  let upstreamHits = 0
+  const upstreamServer = await startServer((_req, res) => {
+    upstreamHits += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  const proxy = await startProxy({
+    getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstreamServer.port) }),
+    maxRequestBodyBytes: 32
+  })
+  try {
+    const res = await postChunked(proxy.port, '/v1/chat/completions', [
+      '{"messages":[{"role":"user",',
+      '"content":"this exceeds 32 bytes"}]}'
+    ])
+    assert.equal(res.statusCode, 413)
+    assert.match(res.body, /payload_too_large/)
+    assert.equal(upstreamHits, 0)
+  } finally {
+    await proxy.close()
+    await upstreamServer.close()
   }
-)
+})
+
+test('proxy allows a request whose body size matches maxRequestBodyBytes exactly', async () => {
+  let upstreamHits = 0
+  const upstreamServer = await startServer((req, res) => {
+    void readBody(req).then(() => {
+      upstreamHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+  })
+  const exactPayload = JSON.stringify({ messages: [] })
+  const exactBytes = Buffer.byteLength(exactPayload)
+  const proxy = await startProxy({
+    getUpstream: () => ({ hostname: '127.0.0.1', port: String(upstreamServer.port) }),
+    maxRequestBodyBytes: exactBytes
+  })
+  try {
+    const okRes = await postRaw(proxy.port, '/v1/chat/completions', exactPayload)
+    assert.equal(okRes.statusCode, 200)
+    assert.equal(upstreamHits, 1)
+
+    const tooBigRes = await postRaw(proxy.port, '/v1/chat/completions', `${exactPayload} `)
+    assert.equal(tooBigRes.statusCode, 413)
+    assert.equal(upstreamHits, 1)
+  } finally {
+    await proxy.close()
+    await upstreamServer.close()
+  }
+})
+
+test('proxy returns 401 before checking maxRequestBodyBytes for unauthenticated callers', async () => {
+  const proxy = await startProxy({ maxRequestBodyBytes: 8 })
+  try {
+    const res = await postJson(
+      proxy.port,
+      '/v1/chat/completions',
+      { messages: [{ role: 'user', content: 'larger than 8 bytes' }] },
+      'Bearer wrong-token'
+    )
+    assert.equal(res.statusCode, 401)
+    assert.match(res.body, /invalid_api_key/)
+  } finally {
+    await proxy.close()
+  }
+})

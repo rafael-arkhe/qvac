@@ -2,6 +2,7 @@
 
 const crypto = require('crypto')
 const http = require('http')
+const net = require('net')
 const ReadyResource = require('ready-resource')
 const {
   ALLOWED_INTERFACES,
@@ -15,10 +16,13 @@ const DEFAULT_MAX_BODY_BYTES = 64 * 1024
 const DEFAULT_HMAC_MAX_SKEW_SECONDS = 300
 const HMAC_HEX_PATTERN = /^[a-f0-9]{64}$/i
 
+const ERR_UNAUTHORIZED = 'ERR_UNAUTHORIZED'
+const ERR_FORBIDDEN_ORIGIN = 'ERR_FORBIDDEN_ORIGIN'
+
 function timingSafeStringEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false
-  const digestA = crypto.createHash('sha256').update(a).digest()
-  const digestB = crypto.createHash('sha256').update(b).digest()
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest()
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest()
   return crypto.timingSafeEqual(digestA, digestB) && a.length === b.length
 }
 
@@ -30,21 +34,48 @@ function normalizeOptionalSecret(value, name) {
   return value.trim()
 }
 
-function resolveAllowedOrigins(allowedOrigins) {
-  if (allowedOrigins === undefined || allowedOrigins === null) {
-    return new Set()
+function isLoopbackHost(host) {
+  if (typeof host !== 'string') return false
+  const normalized = host
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+  if (!normalized) return false
+  if (normalized === 'localhost' || normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') {
+    return true
   }
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = normalized.slice(7)
+    if (net.isIP(mapped) === 4) return mapped.startsWith('127.')
+    const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped)
+    if (hexMatch) {
+      const hi = parseInt(hexMatch[1], 16)
+      return hi >> 8 === 127
+    }
+    return false
+  }
+  return net.isIP(normalized) === 4 && normalized.startsWith('127.')
+}
+
+function resolveAllowedOrigins(allowedOrigins) {
+  if (allowedOrigins === undefined || allowedOrigins === null) return null
   if (!Array.isArray(allowedOrigins)) {
     throw new TypeError('allowedOrigins must be an array of origin strings')
   }
-  const normalized = new Set()
+
+  const resolved = new Set()
   for (const origin of allowedOrigins) {
     if (typeof origin !== 'string' || origin.trim().length === 0) {
-      throw new TypeError('allowedOrigins entries must be non-empty strings')
+      throw new TypeError(`Invalid origin in allowedOrigins: ${String(origin)}`)
     }
-    normalized.add(origin.trim().toLowerCase())
+    const parsed = new URL(origin)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new TypeError(`Unsupported origin protocol in allowedOrigins: ${origin}`)
+    }
+    resolved.add(parsed.origin)
   }
-  return normalized
+
+  return resolved
 }
 
 class HttpRegistrationServer extends ReadyResource {
@@ -71,6 +102,14 @@ class HttpRegistrationServer extends ReadyResource {
     )
     this._hmacMaxSkewSeconds = opts.hmacMaxSkewSeconds ?? DEFAULT_HMAC_MAX_SKEW_SECONDS
     this._allowedOrigins = resolveAllowedOrigins(opts.allowedOrigins)
+    this._allowUnauthenticatedLoopback = opts.allowUnauthenticatedLoopback === true
+
+    if (!this._authToken && !this._hmacSecret && !isLoopbackHost(this._host)) {
+      throw new TypeError(
+        'HttpRegistrationServer requires authToken or hmacSecret when binding to a non-loopback host'
+      )
+    }
+
     this._server = null
   }
 
@@ -150,21 +189,62 @@ class HttpRegistrationServer extends ReadyResource {
 
   _checkOriginAndCsrf(req) {
     const originHeader = req.headers.origin
-    const normalizedOrigin =
-      typeof originHeader === 'string' && originHeader.trim().length > 0
-        ? originHeader.trim().toLowerCase()
-        : null
-
-    if (normalizedOrigin !== null) {
-      if (!this._allowedOrigins.has(normalizedOrigin)) {
+    if (originHeader !== undefined) {
+      if (typeof originHeader !== 'string' || originHeader.trim().toLowerCase() === 'null') {
         return {
           ok: false,
           statusCode: 403,
-          code: 'ERR_ORIGIN_NOT_ALLOWED',
-          message: 'Cross-origin model registration requests are not allowed'
+          code: ERR_FORBIDDEN_ORIGIN,
+          message: 'Cross-origin model registration request is forbidden'
         }
       }
-      return { ok: true }
+
+      let parsed
+      try {
+        parsed = new URL(originHeader)
+      } catch {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: ERR_FORBIDDEN_ORIGIN,
+          message: 'Cross-origin model registration request is forbidden'
+        }
+      }
+
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return {
+          ok: false,
+          statusCode: 403,
+          code: ERR_FORBIDDEN_ORIGIN,
+          message: 'Cross-origin model registration request is forbidden'
+        }
+      }
+
+      if (this._allowedOrigins !== null) {
+        if (!this._allowedOrigins.has(parsed.origin)) {
+          return {
+            ok: false,
+            statusCode: 403,
+            code: ERR_FORBIDDEN_ORIGIN,
+            message: 'Cross-origin model registration request is forbidden'
+          }
+        }
+      } else {
+        const expectedPort = this.port
+        const originPort = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+        const sameOriginLoopback =
+          parsed.protocol === 'http:' &&
+          isLoopbackHost(parsed.hostname) &&
+          originPort === expectedPort
+        if (!sameOriginLoopback) {
+          return {
+            ok: false,
+            statusCode: 403,
+            code: ERR_FORBIDDEN_ORIGIN,
+            message: 'Cross-origin model registration request is forbidden'
+          }
+        }
+      }
     }
 
     const fetchSite =
@@ -176,8 +256,8 @@ class HttpRegistrationServer extends ReadyResource {
       return {
         ok: false,
         statusCode: 403,
-        code: 'ERR_ORIGIN_NOT_ALLOWED',
-        message: 'Cross-site model registration requests are not allowed'
+        code: ERR_FORBIDDEN_ORIGIN,
+        message: 'Cross-site model registration request is forbidden'
       }
     }
 
@@ -243,7 +323,7 @@ class HttpRegistrationServer extends ReadyResource {
     const originCheck = this._checkOriginAndCsrf(req)
     if (!originCheck.ok) {
       this._logger.warn(
-        { code: originCheck.code },
+        { statusCode: originCheck.statusCode, code: originCheck.code },
         'HttpRegistrationServer: rejected cross-origin request'
       )
       this._sendJson(res, originCheck.statusCode, {
@@ -261,16 +341,23 @@ class HttpRegistrationServer extends ReadyResource {
       return
     }
 
+    const unauthenticatedLoopbackAllowed =
+      !this._authToken &&
+      !this._hmacSecret &&
+      this._allowUnauthenticatedLoopback &&
+      isLoopbackHost(this._host)
+
     // Fail closed if no authentication mechanism is configured.
-    if (!this._authToken && !this._hmacSecret) {
+    if (!this._authToken && !this._hmacSecret && !unauthenticatedLoopbackAllowed) {
       this._logger.warn(
+        { statusCode: 401, code: ERR_UNAUTHORIZED },
         'HttpRegistrationServer: rejecting request because no authToken or hmacSecret is configured'
       )
       this._sendJson(
         res,
         401,
         {
-          error: 'ERR_UNAUTHORIZED',
+          error: ERR_UNAUTHORIZED,
           message: 'Authentication is required for model registration'
         },
         { 'WWW-Authenticate': 'Bearer' }
@@ -278,15 +365,19 @@ class HttpRegistrationServer extends ReadyResource {
       return
     }
 
-    const bearerAuthenticated = this._verifyBearerAuth(req)
+    const bearerAuthenticated = unauthenticatedLoopbackAllowed || this._verifyBearerAuth(req)
     const hasHmac = this._hmacSecret !== null && this._hasHmacHeaders(req)
 
     if (!bearerAuthenticated && !hasHmac) {
+      this._logger.warn(
+        { statusCode: 401, code: ERR_UNAUTHORIZED },
+        'HttpRegistrationServer: rejected unauthorized request'
+      )
       this._sendJson(
         res,
         401,
         {
-          error: 'ERR_UNAUTHORIZED',
+          error: ERR_UNAUTHORIZED,
           message: 'Valid Bearer token or HMAC signature is required'
         },
         { 'WWW-Authenticate': 'Bearer' }
@@ -318,7 +409,7 @@ class HttpRegistrationServer extends ReadyResource {
         res,
         401,
         {
-          error: 'ERR_UNAUTHORIZED',
+          error: ERR_UNAUTHORIZED,
           message: 'Invalid or expired HMAC signature'
         },
         { 'WWW-Authenticate': 'Bearer' }
@@ -442,5 +533,7 @@ class HttpRegistrationServer extends ReadyResource {
 }
 
 HttpRegistrationServer.ALLOWED_INTERFACES = ALLOWED_INTERFACES
+HttpRegistrationServer.ERR_UNAUTHORIZED = ERR_UNAUTHORIZED
+HttpRegistrationServer.ERR_FORBIDDEN_ORIGIN = ERR_FORBIDDEN_ORIGIN
 
 module.exports = HttpRegistrationServer

@@ -228,6 +228,34 @@ test('HF download strips Authorization header when redirected across origins', a
   t.alike(await fs.readFile(origin.localPath), payload)
 })
 
+test('HF download blocks HTTPS to HTTP downgrade redirect without retrying', async (t) => {
+  const storage = await createTempStorage(t)
+  let fetchCalls = 0
+  // lunte-disable-next-line require-await
+  const stubFetch = async () => {
+    fetchCalls++
+    return new Response(null, {
+      status: 302,
+      headers: { Location: 'http://cdn.huggingface.co/model.gguf' }
+    })
+  }
+
+  try {
+    await downloadHuggingFace({
+      url: 'https://huggingface.co/org/repo/resolve/main/model.gguf',
+      localPath: path.join(storage, 'model.gguf'),
+      accessToken: 'hf_secret_token_123',
+      logger,
+      fetch: stubFetch
+    })
+    t.fail('Expected HTTPS to HTTP downgrade to be rejected')
+  } catch (err) {
+    t.is(err.code, 'ERR_HTTPS_DOWNGRADE', 'throws ERR_HTTPS_DOWNGRADE on protocol downgrade')
+  }
+
+  t.is(fetchCalls, 1, 'downgraded redirect is never followed or retried')
+})
+
 test('HF download rejects plaintext non-loopback redirects without retrying', async (t) => {
   let requests = 0
   const fixture = await createDownload(t, (req, res) => {

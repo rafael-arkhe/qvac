@@ -112,7 +112,7 @@ function httpRequest(port, method, reqPath, body, extraHeaders = {}) {
   })
 }
 
-test('HTTP POST /models rejects unauthenticated and invalid Bearer requests with 401 and never invokes addModel', async (t) => {
+test('HTTP POST /models rejects missing or invalid Bearer token with 401 and fails closed without authToken', async (t) => {
   const service = createStubRegistryService()
   const server = new HttpRegistrationServer(service, {
     port: 0,
@@ -122,34 +122,46 @@ test('HTTP POST /models rejects unauthenticated and invalid Bearer requests with
   await server.ready()
 
   try {
-    const resMissingAuth = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD)
-    t.is(resMissingAuth.status, 401, 'missing credentials return HTTP 401')
-    t.is(resMissingAuth.json.error, 'ERR_UNAUTHORIZED')
-    t.is(service.calls.length, 0, 'addModel is never invoked without authentication')
+    const resNoAuth = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD)
+    t.is(resNoAuth.status, 401, 'missing Authorization header returns HTTP 401')
+    t.is(resNoAuth.json.error, 'ERR_UNAUTHORIZED')
+    t.is(resNoAuth.headers['www-authenticate'], 'Bearer')
 
-    const resWrongBearer = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, {
+    const resWrongToken = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, {
       Authorization: 'Bearer wrong-token'
     })
-    t.is(resWrongBearer.status, 401, 'invalid bearer token returns HTTP 401')
-    t.is(resWrongBearer.json.error, 'ERR_UNAUTHORIZED')
-    t.is(service.calls.length, 0)
+    t.is(resWrongToken.status, 401, 'wrong Bearer token returns HTTP 401')
+    t.is(resWrongToken.json.error, 'ERR_UNAUTHORIZED')
+
+    const resBadScheme = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, {
+      Authorization: `Basic ${TEST_AUTH_TOKEN}`
+    })
+    t.is(resBadScheme.status, 401, 'non-Bearer Authorization scheme returns HTTP 401')
+    t.is(resBadScheme.json.error, 'ERR_UNAUTHORIZED')
+
+    t.is(service.calls.length, 0, 'addModel is never invoked for unauthenticated requests')
   } finally {
     await server.close()
   }
-})
 
-test('HTTP POST /models fails closed when no authToken or hmacSecret is configured', async (t) => {
-  const service = createStubRegistryService()
-  const server = new HttpRegistrationServer(service, { port: 0, logger: noopLogger })
-  await server.ready()
-
+  const failClosedServer = new HttpRegistrationServer(service, {
+    port: 0,
+    logger: noopLogger
+  })
+  await failClosedServer.ready()
   try {
-    const res = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, AUTH_HEADERS)
-    t.is(res.status, 401, 'unconfigured auth server rejects POST /models fail-closed')
-    t.is(res.json.error, 'ERR_UNAUTHORIZED')
-    t.is(service.calls.length, 0, 'addModel is never invoked when auth is unconfigured')
+    const resFailClosed = await httpRequest(
+      failClosedServer.port,
+      'POST',
+      '/models',
+      VALID_PAYLOAD,
+      AUTH_HEADERS
+    )
+    t.is(resFailClosed.status, 401, 'server without authToken fails closed with HTTP 401')
+    t.is(resFailClosed.json.error, 'ERR_UNAUTHORIZED')
+    t.is(service.calls.length, 0)
   } finally {
-    await server.close()
+    await failClosedServer.close()
   }
 })
 
@@ -226,14 +238,14 @@ test('HTTP POST /models enforces Origin/CSRF and JSON Content-Type checks', asyn
       Origin: 'https://evil.example'
     })
     t.is(resEvilOrigin.status, 403, 'untrusted Origin returns HTTP 403')
-    t.is(resEvilOrigin.json.error, 'ERR_ORIGIN_NOT_ALLOWED')
+    t.is(resEvilOrigin.json.error, 'ERR_FORBIDDEN_ORIGIN')
 
     const resCrossSite = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, {
       ...AUTH_HEADERS,
       'Sec-Fetch-Site': 'cross-site'
     })
     t.is(resCrossSite.status, 403, 'Sec-Fetch-Site: cross-site returns HTTP 403')
-    t.is(resCrossSite.json.error, 'ERR_ORIGIN_NOT_ALLOWED')
+    t.is(resCrossSite.json.error, 'ERR_FORBIDDEN_ORIGIN')
 
     const resTextPlain = await httpRequest(
       server.port,
@@ -257,6 +269,76 @@ test('HTTP POST /models enforces Origin/CSRF and JSON Content-Type checks', asyn
     t.is(service.calls.length, 1)
   } finally {
     await server.close()
+  }
+})
+
+test('HTTP POST /models rejects cross-site Origin header with 403 and allows same-origin loopback', async (t) => {
+  const service = createStubRegistryService()
+  const server = new HttpRegistrationServer(service, {
+    port: 0,
+    logger: noopLogger,
+    authToken: TEST_AUTH_TOKEN
+  })
+  await server.ready()
+
+  try {
+    const resCrossSite = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, {
+      ...AUTH_HEADERS,
+      Origin: 'https://evil.example'
+    })
+    t.is(resCrossSite.status, 403, 'cross-site Origin returns HTTP 403')
+    t.is(resCrossSite.json.error, 'ERR_FORBIDDEN_ORIGIN')
+    t.is(service.calls.length, 0, 'addModel is not invoked for cross-site Origin')
+
+    const resNullOrigin = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, {
+      ...AUTH_HEADERS,
+      Origin: 'null'
+    })
+    t.is(resNullOrigin.status, 403, 'null Origin returns HTTP 403')
+    t.is(resNullOrigin.json.error, 'ERR_FORBIDDEN_ORIGIN')
+    t.is(service.calls.length, 0)
+
+    const resSameOrigin = await httpRequest(server.port, 'POST', '/models', VALID_PAYLOAD, {
+      ...AUTH_HEADERS,
+      Origin: `http://127.0.0.1:${server.port}`
+    })
+    t.is(resSameOrigin.status, 201, 'same-origin loopback request succeeds')
+    t.is(service.calls.length, 1)
+  } finally {
+    await server.close()
+  }
+})
+
+// lunte-disable-next-line require-await
+test('HttpRegistrationServer rejects non-loopback bind without authToken', async (t) => {
+  const service = createStubRegistryService()
+
+  try {
+    // eslint-disable-next-line no-new
+    new HttpRegistrationServer(service, {
+      host: '0.0.0.0',
+      port: 0,
+      logger: noopLogger
+    })
+    t.fail('binding to 0.0.0.0 without authToken should throw')
+  } catch (err) {
+    t.ok(/authToken/i.test(err.message), 'binding to 0.0.0.0 without authToken throws')
+  }
+
+  try {
+    // eslint-disable-next-line no-new
+    new HttpRegistrationServer(service, {
+      host: '192.168.1.10',
+      port: 0,
+      logger: noopLogger,
+      allowUnauthenticatedLoopback: true
+    })
+    t.fail('binding to non-loopback host should ignore allowUnauthenticatedLoopback and throw')
+  } catch (err) {
+    t.ok(
+      /authToken/i.test(err.message),
+      'binding to non-loopback host ignores allowUnauthenticatedLoopback and throws'
+    )
   }
 })
 
@@ -457,11 +539,11 @@ test('HTTP registration server handles invalid JSON, oversized payload, wrong me
     t.is(resTooLarge.status, 413)
     t.is(resTooLarge.json.error, 'ERR_PAYLOAD_TOO_LARGE')
 
-    const resMethod = await httpRequest(server.port, 'GET', '/models')
+    const resMethod = await httpRequest(server.port, 'GET', '/models', undefined, AUTH_HEADERS)
     t.is(resMethod.status, 405)
     t.is(resMethod.headers.allow, 'POST')
 
-    const resNotFound = await httpRequest(server.port, 'GET', '/unknown')
+    const resNotFound = await httpRequest(server.port, 'GET', '/unknown', undefined, AUTH_HEADERS)
     t.is(resNotFound.status, 404)
 
     t.is(service.calls.length, 0)

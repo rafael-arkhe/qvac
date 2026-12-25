@@ -8,9 +8,10 @@
  * This module does NOT touch OPUS or IndicTrans models.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_BERGAMOT_ARTIFACT_BYTES = void 0;
+exports.resolveSafeModelDestPath = exports.MAX_BERGAMOT_ARTIFACT_BYTES = exports.DEFAULT_MAX_FILE_BYTES = void 0;
 exports.normalizeBcp47Lang = normalizeBcp47Lang;
-exports.resolveSafeModelDestPath = resolveSafeModelDestPath;
+exports.sha256Hex = sha256Hex;
+exports.resolveBergamotDestPath = resolveBergamotDestPath;
 exports.getBergamotFileNames = getBergamotFileNames;
 exports.hasBergamotModelFiles = hasBergamotModelFiles;
 exports.downloadBergamotFromFirefox = downloadBergamotFromFirefox;
@@ -35,6 +36,8 @@ function isMissingModuleError(error, moduleName) {
         error.code === MODULE_NOT_FOUND_CODE &&
         missingModuleSpecifier(error) === moduleName);
 }
+/** Default maximum size (128 MiB) for a single downloaded Bergamot model artifact. */
+exports.DEFAULT_MAX_FILE_BYTES = 128 * 1024 * 1024;
 exports.MAX_BERGAMOT_ARTIFACT_BYTES = 256 * 1024 * 1024;
 function loadBareFetch() {
     try {
@@ -162,26 +165,30 @@ function tryLoadCrypto(specifier) {
     }
     return undefined;
 }
-function computeSha256Hex(data) {
+/**
+ * Computes lowercase hexadecimal SHA-256 digest of `bytes`.
+ */
+function sha256Hex(bytes) {
     const cryptoMod = tryLoadCrypto(BARE_CRYPTO_MODULE) ?? tryLoadCrypto("node:crypto");
     if (cryptoMod?.createHash) {
-        return cryptoMod.createHash("sha256").update(data).digest("hex").toLowerCase();
+        return cryptoMod.createHash("sha256").update(bytes).digest("hex").toLowerCase();
     }
-    return sha256HexFallback(data);
+    return sha256HexFallback(bytes);
 }
 /**
  * Resolves a model artifact destination path safely inside `destDir`.
  * Rejects empty names, `.`/`..`, path separators, NUL bytes, and any resolved
  * path escaping `path.resolve(destDir)`.
  */
-function resolveSafeModelDestPath(destDir, filename) {
+function resolveBergamotDestPath(destDir, filename) {
     if (typeof filename !== "string" ||
         filename.length === 0 ||
         filename === "." ||
         filename === ".." ||
         filename.includes("/") ||
         filename.includes("\\") ||
-        filename.includes("\0")) {
+        filename.includes("\0") ||
+        path.basename(filename) !== filename) {
         throw new Error(`Unsafe Bergamot model filename: ${JSON.stringify(filename)}`);
     }
     const barePath = path;
@@ -190,11 +197,20 @@ function resolveSafeModelDestPath(destDir, filename) {
     const dirPrefix = resolvedDir.endsWith(barePath.sep)
         ? resolvedDir
         : `${resolvedDir}${barePath.sep}`;
-    if (!resolvedDest.startsWith(dirPrefix)) {
+    const rel = barePath.relative(resolvedDir, resolvedDest);
+    if (!resolvedDest.startsWith(dirPrefix) ||
+        !rel ||
+        rel === "." ||
+        rel === ".." ||
+        rel.startsWith("..") ||
+        barePath.isAbsolute(rel) ||
+        rel.includes("/") ||
+        rel.includes("\\")) {
         throw new Error(`Resolved Bergamot model path escapes destination directory: ${filename}`);
     }
     return resolvedDest;
 }
+exports.resolveSafeModelDestPath = resolveBergamotDestPath;
 /**
  * Returns expected Bergamot model filenames for a language pair.
  * CJK target languages (zh, ja, ko) use separate src/trg vocabs.
@@ -247,6 +263,83 @@ function _isDownloadedFile(destPath) {
         return false;
     }
 }
+function buildAttachmentUrl(location) {
+    if (!location ||
+        location.includes("\0") ||
+        location.includes("\\") ||
+        location.startsWith("/") ||
+        location.includes("://")) {
+        throw new Error(`Unsafe Firefox attachment location: ${location}`);
+    }
+    const segments = location.split("/");
+    if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+        throw new Error(`Unsafe Firefox attachment location: ${location}`);
+    }
+    return `${FIREFOX_ATTACHMENT_BASE}/${location}`;
+}
+function parseExpectedSha256(hash, filename) {
+    const normalized = typeof hash === "string" ? hash.trim().toLowerCase() : "";
+    if (!SHA256_HEX_PATTERN.test(normalized)) {
+        throw new Error(`Missing or invalid SHA-256 hash for Bergamot artifact: ${filename}`);
+    }
+    return normalized;
+}
+function resolveMaxFileBytes(options) {
+    const raw = options?.maxFileBytes ?? options?.maxBytes;
+    if (raw === undefined)
+        return exports.DEFAULT_MAX_FILE_BYTES;
+    if (!Number.isSafeInteger(raw) || raw <= 0) {
+        throw new RangeError("maxFileBytes must be a positive safe integer");
+    }
+    return raw;
+}
+function _isVerifiedDownloadedFile(destPath, expectedHash, maxFileBytes, expectedSize) {
+    if (!_isDownloadedFile(destPath))
+        return false;
+    try {
+        const stat = fs.statSync(destPath);
+        if (stat.size > maxFileBytes)
+            return false;
+        if (expectedSize !== undefined && stat.size !== expectedSize)
+            return false;
+        const raw = fs.readFileSync(destPath);
+        const bytes = typeof raw === "string" ? Buffer.from(raw) : raw;
+        return sha256Hex(bytes) === expectedHash;
+    }
+    catch {
+        return false;
+    }
+}
+async function readResponseBytesWithLimit(response, maxFileBytes, url) {
+    const rawContentLength = response.headers?.get("content-length");
+    if (rawContentLength !== null && rawContentLength !== undefined) {
+        const trimmed = rawContentLength.trim();
+        if (/^\d+$/.test(trimmed)) {
+            const declaredLength = Number(trimmed);
+            if (declaredLength > maxFileBytes) {
+                throw new Error(`Download from ${url} exceeds maxFileBytes limit (${declaredLength} > ${maxFileBytes})`);
+            }
+        }
+    }
+    if (response.body && Symbol.asyncIterator in response.body) {
+        const chunks = [];
+        let totalBytes = 0;
+        for await (const chunk of response.body) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            totalBytes += buf.byteLength;
+            if (totalBytes > maxFileBytes) {
+                throw new Error(`Download from ${url} exceeds maxFileBytes limit (${totalBytes} > ${maxFileBytes})`);
+            }
+            chunks.push(buf);
+        }
+        return Buffer.concat(chunks, totalBytes);
+    }
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maxFileBytes) {
+        throw new Error(`Download from ${url} exceeds maxFileBytes limit (${buffer.byteLength} > ${maxFileBytes})`);
+    }
+    return Buffer.from(buffer);
+}
 function writeFileAtomically(destPath, data) {
     const tmpPath = `${destPath}.tmp-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     try {
@@ -266,57 +359,42 @@ function writeFileAtomically(destPath, data) {
 }
 /**
  * Downloads a single file from a URL to a local path.
- * Follows redirects via bare-fetch, enforces `maxBytes`, validates SHA-256
- * when `expectedSha256` is provided, and writes atomically only after checks pass.
- * Skips the fetch entirely if the file already exists with non-trivial size.
+ * Follows redirects via bare-fetch, enforces `maxFileBytes`, verifies SHA-256,
+ * and writes atomically only after all checks pass.
  */
-async function downloadFile(url, destPath, options) {
-    if (_isDownloadedFile(destPath)) {
-        return fs.statSync(destPath).size;
-    }
-    const maxBytes = options?.maxBytes ?? exports.MAX_BERGAMOT_ARTIFACT_BYTES;
-    if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
-        throw new Error(`Invalid maxBytes limit: ${String(maxBytes)}`);
-    }
-    const expectedHash = typeof options?.expectedSha256 === "string"
-        ? options.expectedSha256.trim().toLowerCase()
-        : undefined;
-    if (expectedHash !== undefined && expectedHash.length > 0) {
-        if (!SHA256_HEX_PATTERN.test(expectedHash)) {
-            throw new Error(`Invalid expected SHA-256 hash for ${url}: ${JSON.stringify(options?.expectedSha256)}`);
+async function downloadFile(url, destPath, fetchFn, expectedHash, maxFileBytes, expectedSize) {
+    if (expectedSize !== undefined) {
+        if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
+            throw new Error(`Invalid attachment size for ${url}: ${expectedSize}`);
+        }
+        if (expectedSize > maxFileBytes) {
+            throw new Error(`Attachment ${url} exceeds maxFileBytes limit (${expectedSize} > ${maxFileBytes})`);
         }
     }
-    const fetch = options?.fetch ?? loadBareFetch();
-    const response = await fetch(url, { redirect: "follow", follow: 5 });
+    if (_isVerifiedDownloadedFile(destPath, expectedHash, maxFileBytes, expectedSize)) {
+        return fs.statSync(destPath).size;
+    }
+    const response = await fetchFn(url, { redirect: "follow", follow: 5 });
     if (!response.ok) {
         throw new Error(`HTTP ${response.status} downloading ${url}`);
     }
-    const declaredLengthHeader = response.headers?.get("content-length");
-    if (declaredLengthHeader && /^\d+$/.test(declaredLengthHeader.trim())) {
-        const declaredLength = Number(declaredLengthHeader.trim());
-        if (declaredLength > maxBytes) {
-            throw new Error(`Artifact ${url} declares ${declaredLength} bytes, exceeding limit of ${maxBytes} bytes`);
-        }
+    const bytes = await readResponseBytesWithLimit(response, maxFileBytes, url);
+    if (expectedSize !== undefined && bytes.byteLength !== expectedSize) {
+        throw new Error(`Size mismatch downloading ${url}: expected ${expectedSize} bytes, got ${bytes.byteLength}`);
     }
-    const buffer = await response.arrayBuffer();
-    if (buffer.byteLength > maxBytes) {
-        throw new Error(`Artifact ${url} size ${buffer.byteLength} bytes exceeds limit of ${maxBytes} bytes`);
+    const actualHash = sha256Hex(bytes);
+    if (actualHash !== expectedHash) {
+        throw new Error(`SHA-256 mismatch downloading ${url}: expected ${expectedHash}, got ${actualHash}`);
     }
-    const data = Buffer.from(buffer);
-    if (expectedHash !== undefined && expectedHash.length > 0) {
-        const actualHash = computeSha256Hex(data);
-        if (actualHash !== expectedHash) {
-            throw new Error(`SHA-256 mismatch for ${url}: expected ${expectedHash}, got ${actualHash}`);
-        }
-    }
-    writeFileAtomically(destPath, data);
-    return buffer.byteLength;
+    writeFileAtomically(destPath, bytes);
+    return bytes.byteLength;
 }
 /**
  * Downloads Bergamot model files from Mozilla's Firefox Remote Settings CDN.
  * This is the same source Firefox itself uses for translation models.
  */
 async function downloadBergamotFromFirefox(srcLang, dstLang, destDir, options) {
+    const maxFileBytes = resolveMaxFileBytes(options);
     const fetch = options?.fetch ?? loadBareFetch();
     console.log(`[bergamot-fetcher] Downloading ${srcLang}-${dstLang} from Firefox Remote Settings CDN...`);
     const res = await fetch(FIREFOX_RECORDS_URL);
@@ -348,19 +426,16 @@ async function downloadBergamotFromFirefox(srcLang, dstLang, destDir, options) {
         if (seenFilenames.has(filename))
             continue;
         seenFilenames.add(filename);
-        const url = `${FIREFOX_ATTACHMENT_BASE}/${att.location}`;
-        const dest = resolveSafeModelDestPath(destDir, filename);
-        if (_isDownloadedFile(dest)) {
+        const dest = resolveBergamotDestPath(destDir, filename);
+        const url = buildAttachmentUrl(att.location);
+        const expectedHash = parseExpectedSha256(att.hash, filename);
+        if (_isVerifiedDownloadedFile(dest, expectedHash, maxFileBytes, att.size)) {
             const existingMB = fs.statSync(dest).size / 1024 / 1024;
             console.log(`[bergamot-fetcher]   ✓ ${filename} (${existingMB.toFixed(1)}MB, cached)`);
             continue;
         }
         console.log(`[bergamot-fetcher]   Downloading ${filename}...`);
-        const bytes = await downloadFile(url, dest, {
-            fetch,
-            maxBytes: options?.maxBytes,
-            expectedSha256: att.hash,
-        });
+        const bytes = await downloadFile(url, dest, fetch, expectedHash, maxFileBytes, att.size);
         console.log(`[bergamot-fetcher]   ✓ ${filename} (${(bytes / 1024 / 1024).toFixed(1)}MB)`);
     }
     if (!hasBergamotModelFiles(destDir)) {
@@ -383,10 +458,10 @@ async function downloadBergamotFromFirefox(srcLang, dstLang, destDir, options) {
  * @param destDir  Directory to store model files
  * @returns Resolved path to the model directory
  */
-async function ensureBergamotModelFiles(srcLang, dstLang, destDir) {
+async function ensureBergamotModelFiles(srcLang, dstLang, destDir, options) {
     if (hasBergamotModelFiles(destDir)) {
         console.log(`[bergamot-fetcher] Model already available at ${destDir}`);
         return destDir;
     }
-    return await downloadBergamotFromFirefox(srcLang, dstLang, destDir);
+    return await downloadBergamotFromFirefox(srcLang, dstLang, destDir, options);
 }
