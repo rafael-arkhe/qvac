@@ -37,6 +37,9 @@ export { expectationSchema } from './schemas/expectations.js'
 export {
   ABLATION_MANIFEST_SCHEMA_VERSION,
   DEFAULT_MIN_SEEDS,
+  commitSha40Schema,
+  manifestSha256Schema,
+  mechanismSuiteSchema,
   ablationHooksSchema,
   ablationRegimeResultSchema,
   ablationComparisonSchema,
@@ -44,7 +47,10 @@ export {
   ablationManifestSchema
 } from './schemas/ablation-manifest.js'
 export type {
+  MechanismSuite,
   AblationHooks,
+  RealExperimentTrialResult,
+  RealExperimentExecutor,
   AblatableRunner,
   AblationRegimeResult,
   AblationComparison,
