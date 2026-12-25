@@ -241,7 +241,7 @@ program
 
 program
   .command('ablation:run')
-  .description('Executar ablação determinística sob demanda e gravar o manifesto JSON')
+  .description('Executar ablação real sob demanda e gravar o manifesto JSON canônico')
   .option(
     '--output <file>',
     'Caminho do arquivo JSON do manifesto',
@@ -249,6 +249,11 @@ program
   )
   .option('--seeds <count>', 'Quantidade de seeds determinísticas (mínimo 20 para PASS)', '20')
   .option('--alpha <number>', 'Limiar de significância estatística (padrão: 0.05)', '0.05')
+  .option(
+    '--mechanism <suite>',
+    'Suíte de mecanismo real (action_gate | model_registry | caution_without_stop)',
+    'action_gate'
+  )
   .option('--run-id <id>', 'Identificador único da execução')
   .action(ablationRun)
 

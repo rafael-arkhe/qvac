@@ -25,6 +25,7 @@ import {
   ModelRegistryModelNotFoundError,
   ModelRegistryQueryFailedError
 } from '@/errors/index'
+import { findUnsafeArtifactExtension } from '@/registry-protocol'
 
 interface QvacError extends Error {
   code?: number
@@ -80,6 +81,11 @@ export function processRegistryModel(model: QVACModelEntry): ModelRegistryEntry 
     return null
   }
 
+  if (findUnsafeArtifactExtension(model.path) !== null) {
+    logger.warn(`Skipping model with unsafe artifact extension: ${model.path}`)
+    return null
+  }
+
   const filename = model.path.split('/').pop() || model.path
   const blobBinding = model.blobBinding
 
@@ -89,8 +95,12 @@ export function processRegistryModel(model: QVACModelEntry): ModelRegistryEntry 
   const blobByteOffset = blobBinding?.byteOffset ?? 0
   const expectedSize = blobBinding?.byteLength ?? 0
   // sha256 lives on blobBinding at runtime (per hyperschema), fall back to top-level
-  const sha256Checksum =
-    (blobBinding as unknown as Record<string, string>)?.['sha256'] || model.sha256 || ''
+  const rawSha256 = (blobBinding as unknown as Record<string, string>)?.['sha256'] ?? model.sha256
+  const sha256Checksum = typeof rawSha256 === 'string' ? rawSha256.trim() : ''
+  if (!sha256Checksum) {
+    logger.warn(`Skipping model without sha256 checksum: ${model.path}`)
+    return null
+  }
 
   const addon = getAddonFromEngine(engine)
 

@@ -6,12 +6,25 @@ import type { ModelFilesHold } from '@/utils/cache/model-links'
 /**
  * Per-call overrides for HTTP download security. Each field, when set, takes
  * precedence over the engine config; when unset it falls back to the config
- * value (default false).
+ * value (contract default: `requireHttpChecksum: true`,
+ * `requireSecureTransport: true`).
  */
 export interface DownloadSecurityOptions {
+  /** Require a verified HTTP checksum for model/asset downloads (default: `true`). */
   requireHttpChecksum?: boolean | undefined
+  /** Require HTTPS / secure transport for model/asset downloads (default: `true`). */
   requireSecureTransport?: boolean | undefined
 }
+
+export const DEFAULT_DOWNLOAD_SECURITY_OPTIONS: Readonly<
+  Required<{
+    requireHttpChecksum: boolean
+    requireSecureTransport: boolean
+  }>
+> = Object.freeze({
+  requireHttpChecksum: true,
+  requireSecureTransport: true
+})
 
 export interface DownloadStats {
   downloadTimeMs?: number

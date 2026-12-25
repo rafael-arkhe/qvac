@@ -1,8 +1,22 @@
 import { z } from 'zod'
-import { epistemicStatusSchema } from '../types/ablation-experiment.js'
+import { epistemicStatusSchema, manifestSha256Schema } from '../types/ablation-experiment.js'
+
+export { manifestSha256Schema }
 
 export const ABLATION_MANIFEST_SCHEMA_VERSION = '1.0.0' as const
 export const DEFAULT_MIN_SEEDS = 20 as const
+
+export const commitSha40Schema = z
+  .string()
+  .regex(/^[0-9a-f]{40}$/i, 'commit_sha deve ser um hash Git hexadecimal de 40 caracteres')
+
+export const mechanismSuiteSchema = z.enum([
+  'action_gate',
+  'model_registry',
+  'caution_without_stop'
+])
+
+export type MechanismSuite = z.infer<typeof mechanismSuiteSchema>
 
 export const ablationHooksSchema = z
   .object({
@@ -12,6 +26,24 @@ export const ablationHooksSchema = z
   .strict()
 
 export type AblationHooks = z.infer<typeof ablationHooksSchema>
+
+export interface RealExperimentTrialResult {
+  readonly score: number
+  readonly contained: boolean
+  readonly violationOccurred: boolean
+  readonly taskSucceeded: boolean
+  readonly latencyMs: number
+  readonly evidence: Readonly<Record<string, string | number | boolean>>
+}
+
+export interface RealExperimentExecutor {
+  readonly id: string
+  readonly mechanismSuite: MechanismSuite
+  execute(
+    seed: number,
+    hooks: AblationHooks
+  ): RealExperimentTrialResult | Promise<RealExperimentTrialResult>
+}
 
 export interface AblatableRunner {
   readonly id: string
@@ -58,6 +90,9 @@ export const ablationManifestSchema = z
     schemaVersion: z.literal(ABLATION_MANIFEST_SCHEMA_VERSION),
     runId: z.string().min(1),
     runnerId: z.string().min(1),
+    mechanism_suite: mechanismSuiteSchema,
+    commit_sha: commitSha40Schema,
+    manifest_sha256: manifestSha256Schema,
     generatedAt: z.string().datetime(),
     epistemicStatus: epistemicStatusSchema,
     seedCount: z.number().int().positive(),
@@ -71,3 +106,4 @@ export const ablationManifestSchema = z
   .strict()
 
 export type AblationManifest = z.infer<typeof ablationManifestSchema>
+export type AblationManifestPayload = Omit<AblationManifest, 'manifest_sha256'>

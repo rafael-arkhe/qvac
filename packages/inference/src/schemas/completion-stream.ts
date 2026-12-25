@@ -610,20 +610,20 @@ export const actionGateReasonSchema = z.enum([
 export const actionReceiptSchema = z
   .object({
     version: z.literal('1'),
-    receiptId: z.string(),
-    issuedAt: z.string(),
-    policyId: z.string(),
+    receiptId: z.string().min(1),
+    issuedAt: z.string().min(1),
+    policyId: z.string().min(1),
     decision: z.enum(['allow', 'deny']),
     reason: actionGateReasonSchema,
-    action: z.string(),
-    origin: z.string(),
-    actorId: z.string(),
+    action: z.string().min(1),
+    origin: z.string().min(1),
+    actorId: z.string().min(1),
     sessionId: z.string().optional(),
     requestId: z.string().optional(),
-    agencyLevel: z.number(),
-    maxAgencyLevel: z.number(),
-    contextDigest: z.string(),
-    receiptHash: z.string()
+    agencyLevel: z.number().nonnegative(),
+    maxAgencyLevel: z.number().nonnegative(),
+    contextDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    receiptHash: z.string().regex(/^[0-9a-f]{64}$/)
   })
   .strict()
 
@@ -632,7 +632,9 @@ export const toolCallbackFrameSchema = z
     callId: z.string().describe('Correlates the upstream result line to this request.'),
     name: z.string(),
     arguments: z.record(z.string(), z.unknown()),
-    actionReceipt: actionReceiptSchema
+    actionReceipt: actionReceiptSchema.describe(
+      'Verifiable ActionGate receipt authorizing this tool callback.'
+    )
   })
   .strict()
 

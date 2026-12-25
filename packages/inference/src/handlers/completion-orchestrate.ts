@@ -20,12 +20,13 @@ import {
   DEFAULT_AGENCY_THRESHOLD_POLICY,
   canonicalStringify,
   createActionReceipt,
-  getActiveActionGate,
+  getActionGate,
+  recordActionReceipt,
   verifyActionReceipt,
   type ActionContext,
   type ActionGateProtocol,
-  type GateDecision,
-  type OrchestrateActionGateOptions
+  type ActionReceipt,
+  type GateDecision
 } from '@/action-gate'
 
 const DEFAULT_MAX_TOOL_TURNS = 8
@@ -180,6 +181,14 @@ type RunTurn = (
   request: CompletionStreamRequest
 ) => AsyncGenerator<CompletionStreamResponse, void, unknown>
 
+export interface OrchestrateCompletionOptions {
+  readonly actionGate?: ActionGateProtocol | undefined
+  readonly actionContext?: Partial<ActionContext> | undefined
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+  readonly actorId?: string | undefined
+  readonly origin?: string | undefined
+}
+
 function failClosedToolDecision(
   context: ActionContext,
   policyId: string,
@@ -194,7 +203,12 @@ function failClosedToolDecision(
     actorId: context.actorId || 'owner',
     sessionId: context.sessionId,
     requestId: context.requestId,
-    agencyLevel: AGENCY_LEVEL.ACT,
+    agencyLevel:
+      typeof context.agencyLevel === 'number' &&
+      Number.isFinite(context.agencyLevel) &&
+      context.agencyLevel >= 0
+        ? context.agencyLevel
+        : AGENCY_LEVEL.ACT,
     maxAgencyLevel,
     metadata: context.metadata
   })
@@ -204,10 +218,10 @@ function failClosedToolDecision(
 function evaluateToolCallbackActionGate(
   call: { readonly id: string; readonly name: string; readonly arguments: Record<string, unknown> },
   turn: number,
-  request: Pick<CompletionOrchestrateRequest, 'sessionId' | 'requestId'>,
-  gateOptions?: OrchestrateActionGateOptions
+  request: Pick<CompletionOrchestrateRequest, 'sessionId' | 'requestId' | 'modelId'>,
+  options?: OrchestrateCompletionOptions
 ): GateDecision {
-  const gate: ActionGateProtocol = gateOptions?.actionGate ?? getActiveActionGate()
+  const gate: ActionGateProtocol = options?.actionGate ?? getActionGate()
   const fallbackPolicyId =
     typeof gate?.policy?.policyId === 'string' && gate.policy.policyId
       ? gate.policy.policyId
@@ -225,17 +239,31 @@ function evaluateToolCallbackActionGate(
     typeof gate?.policy?.operationLevels === 'object' &&
     Object.prototype.hasOwnProperty.call(gate.policy.operationLevels, specificAction)
 
+  const override = options?.actionContext
+  const hasOrigin =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'origin')
+  const hasActorId =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'actorId')
+  const hasAgencyLevel =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'agencyLevel')
+  const sessionId = override?.sessionId ?? request.sessionId
+  const requestId = override?.requestId ?? request.requestId
+
   const context: ActionContext = {
     action: hasSpecificLevel ? specificAction : 'toolCallback',
-    origin: gateOptions?.origin ?? 'qvac:completionOrchestrate',
-    actorId: gateOptions?.actorId ?? request.sessionId ?? 'owner',
-    agencyLevel: AGENCY_LEVEL.ACT,
-    ...(request.sessionId !== undefined ? { sessionId: request.sessionId } : {}),
-    ...(request.requestId !== undefined ? { requestId: request.requestId } : {}),
+    origin: (hasOrigin
+      ? override.origin
+      : (options?.origin ?? 'qvac:completionOrchestrate')) as string,
+    actorId: (hasActorId ? override.actorId : (options?.actorId ?? sessionId ?? 'owner')) as string,
+    agencyLevel: (hasAgencyLevel ? override.agencyLevel : AGENCY_LEVEL.ACT) as number,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
     metadata: {
+      ...(override?.metadata ?? {}),
       callId: call.id,
       toolName: call.name,
       argumentsCanonical: canonicalStringify(call.arguments),
+      modelId: request.modelId,
       turn
     }
   }
@@ -256,7 +284,8 @@ function evaluateToolCallbackActionGate(
         typeof evaluated === 'object' &&
         verifyActionReceipt(evaluated.receipt) &&
         gate.verifyReceipt(evaluated.receipt) &&
-        evaluated.allowed === (evaluated.receipt.decision === 'allow')
+        evaluated.allowed === (evaluated.receipt.decision === 'allow') &&
+        (!evaluated.allowed || evaluated.receipt.action === context.action)
       decision = receiptValid
         ? evaluated
         : failClosedToolDecision(context, fallbackPolicyId, fallbackMaxLevel)
@@ -265,7 +294,7 @@ function evaluateToolCallbackActionGate(
     decision = failClosedToolDecision(context, fallbackPolicyId, fallbackMaxLevel)
   }
 
-  gateOptions?.onActionReceipt?.(decision.receipt)
+  recordActionReceipt(decision.receipt, options?.onActionReceipt)
   return decision
 }
 
@@ -273,14 +302,14 @@ function evaluateToolCallbackActionGate(
  * The orchestration core, pure over its collaborators so it unit-tests
  * without the plugin registry: runs completion turns, forwards their events
  * downstream, and when a turn requests tool calls, mediates each call through
- * `ActionGate` before emitting `toolCallback` (with mandatory `actionReceipt`)
- * or a deterministic `toolBlocked` frame when denied.
+ * `ActionGate` before emitting `toolCallback` (with mandatory verifiable
+ * `actionReceipt`) or a deterministic fail-closed `toolBlocked` frame when denied.
  */
 export async function* orchestrateCompletion(
   request: CompletionOrchestrateRequest,
   runTurn: RunTurn,
   reader: Pick<ToolResultReader, 'waitFor'>,
-  gateOptions?: OrchestrateActionGateOptions
+  options?: OrchestrateCompletionOptions
 ): AsyncGenerator<CompletionOrchestrateResponse> {
   // Pull the loop bound out of the per-turn base; everything else (including
   // `requestId`) flows into each inner completionStream turn. The handler runs
@@ -334,7 +363,7 @@ export async function* orchestrateCompletion(
         ]
         continue
       }
-      const gateDecision = evaluateToolCallbackActionGate(call, turn, request, gateOptions)
+      const gateDecision = evaluateToolCallbackActionGate(call, turn, request, options)
       if (!gateDecision.allowed) {
         const errorMessage =
           `FAIL_CLOSED: Tool "${call.name}" denied by ActionGate (${gateDecision.reason}): ` +
@@ -465,7 +494,7 @@ const CHILD_ID_SEPARATOR = '\u0001'
 export async function* handleCompletionOrchestrate(
   request: CompletionOrchestrateRequest,
   inputStream: AsyncIterable<Buffer>,
-  gateOptions?: OrchestrateActionGateOptions
+  options?: OrchestrateCompletionOptions
 ): AsyncGenerator<CompletionOrchestrateResponse> {
   const reader = new ToolResultReader(inputStream)
   await using completion = await beginOrchestratedCompletion(request)
@@ -495,7 +524,7 @@ export async function* handleCompletionOrchestrate(
       { ...request, requestId: completion.requestId },
       runTurn,
       registeredToolWaits(reader, completion),
-      gateOptions
+      options
     )
   } finally {
     // Tear the reader down however orchestration ends -- natural finish, turn

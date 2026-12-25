@@ -9,6 +9,7 @@ const {
   resolveAllowedInterfaces,
   validateHttpRegistrationPayload
 } = require('./http-registration-schema')
+const { REGISTRY_PROTOCOL_ERROR_CODES, RegistryProtocolError } = require('./registry-protocol')
 
 const DEFAULT_PORT = 9211
 const DEFAULT_HOST = '127.0.0.1'
@@ -458,14 +459,7 @@ class HttpRegistrationServer extends ReadyResource {
       return
     }
 
-    // Keep provenance and allowed_interface isolated to the HTTP boundary so
-    // RegistryService / model-fit / inference/registry.ts remain decoupled.
-    const {
-      provenance,
-      allowed_interface: allowedInterface,
-      skipExisting = false,
-      ...modelEntry
-    } = validation.data
+    const { skipExisting = false, ...modelEntry } = validation.data
 
     try {
       const result = await this._service.addModel(modelEntry, { skipExisting })
@@ -475,10 +469,27 @@ class HttpRegistrationServer extends ReadyResource {
           path: result.path,
           source: result.source
         },
-        provenance,
-        allowed_interface: allowedInterface
+        provenance: modelEntry.provenance,
+        allowed_interface: modelEntry.allowed_interface
       })
     } catch (err) {
+      if (err instanceof RegistryProtocolError) {
+        const statusCode =
+          err.code === REGISTRY_PROTOCOL_ERROR_CODES.PROVENANCE_REQUIRED ||
+          err.code === REGISTRY_PROTOCOL_ERROR_CODES.ALLOWED_INTERFACE_MISMATCH
+            ? 403
+            : 400
+        this._logger.warn(
+          { statusCode, code: err.code, message: err.message },
+          'HttpRegistrationServer: registry protocol rejected model registration'
+        )
+        this._sendJson(res, statusCode, {
+          error: err.code,
+          message: err.message
+        })
+        return
+      }
+
       this._logger.error({ err }, 'HttpRegistrationServer: failed to register model')
       this._sendJson(res, 500, {
         error: 'ERR_REGISTRATION_FAILED',

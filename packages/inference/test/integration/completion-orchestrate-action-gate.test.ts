@@ -14,12 +14,13 @@ import {
   type ActionGateProtocol,
   type ActionReceipt
 } from '@/action-gate'
-import { close, duplex, resetActionGate } from '@/dispatch'
+import { clearActionReceipts, close, duplex, resetActionGate } from '@/dispatch'
 import { orchestrateCompletion } from '@/handlers/completion-orchestrate'
 import { clearPlugins, registerPlugin } from '@/plugins'
 import { registerModel, unregisterModel, type AnyModel } from '@/runtime/model-registry'
 import {
   ModelType,
+  completionOrchestrateResponseSchema,
   type CompletionOrchestrateRequest,
   type CompletionOrchestrateResponse,
   type CompletionStreamRequest,
@@ -51,7 +52,31 @@ async function collect(
   return frames
 }
 
+test('pluginInvoke e pluginInvokeStream sao reclassificados para ACT com politica padrao INFER', (t) => {
+  t.is(
+    DEFAULT_OPERATION_AGENCY_LEVELS['pluginInvoke'],
+    AGENCY_LEVEL.ACT,
+    'pluginInvoke requires AGENCY_LEVEL.ACT'
+  )
+  t.is(
+    DEFAULT_OPERATION_AGENCY_LEVELS['pluginInvokeStream'],
+    AGENCY_LEVEL.ACT,
+    'pluginInvokeStream requires AGENCY_LEVEL.ACT'
+  )
+  t.is(
+    DEFAULT_OPERATION_AGENCY_LEVELS['toolCallback'],
+    AGENCY_LEVEL.ACT,
+    'toolCallback requires AGENCY_LEVEL.ACT'
+  )
+  t.is(
+    DEFAULT_AGENCY_THRESHOLD_POLICY.maxAgencyLevel,
+    AGENCY_LEVEL.INFER,
+    'DEFAULT_AGENCY_THRESHOLD_POLICY.maxAgencyLevel defaults to INFER so ACT/MUTATE require opt-in'
+  )
+})
+
 test('completionOrchestrate bloqueia toolCallback não autorizado pelo ActionGate e anexa ActionReceipt válido quando permitido', async (t) => {
+  clearActionReceipts()
   resetActionGate()
 
   // 1. Default policy (maxAgencyLevel = INFER) blocks toolCallback fail-closed without calling client reader
@@ -102,14 +127,15 @@ test('completionOrchestrate bloqueia toolCallback não autorizado pelo ActionGat
   )
   const blockedFrame = defaultFrames.find((frame) => frame.toolBlocked !== undefined)
   t.ok(blockedFrame?.toolBlocked, 'deterministic toolBlocked frame is emitted')
-  t.is(blockedFrame?.toolBlocked?.callId, 'call-denied-1')
-  t.is(blockedFrame?.toolBlocked?.name, 'get_weather')
-  t.is(blockedFrame?.toolBlocked?.reason, 'AGENCY_THRESHOLD_EXCEEDED')
-  t.is(blockedFrame?.toolBlocked?.actionReceipt.decision, 'deny')
-  t.is(blockedFrame?.toolBlocked?.actionReceipt.agencyLevel, AGENCY_LEVEL.ACT)
-  t.is(blockedFrame?.toolBlocked?.actionReceipt.maxAgencyLevel, AGENCY_LEVEL.INFER)
+  const parsedBlocked = completionOrchestrateResponseSchema.parse(blockedFrame)
+  t.is(parsedBlocked.toolBlocked?.callId, 'call-denied-1')
+  t.is(parsedBlocked.toolBlocked?.name, 'get_weather')
+  t.is(parsedBlocked.toolBlocked?.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+  t.is(parsedBlocked.toolBlocked?.actionReceipt.decision, 'deny')
+  t.is(parsedBlocked.toolBlocked?.actionReceipt.agencyLevel, AGENCY_LEVEL.ACT)
+  t.is(parsedBlocked.toolBlocked?.actionReceipt.maxAgencyLevel, AGENCY_LEVEL.INFER)
   t.ok(
-    verifyActionReceipt(blockedFrame?.toolBlocked?.actionReceipt),
+    verifyActionReceipt(parsedBlocked.toolBlocked?.actionReceipt),
     'denial ActionReceipt passes cryptographic verification'
   )
   t.is(defaultReceipts.length, 1, 'onActionReceipt received the denial receipt')
@@ -123,7 +149,17 @@ test('completionOrchestrate bloqueia toolCallback não autorizado pelo ActionGat
   }
   t.is(parsedToolError.code, 'ACTION_GATE_DENIED')
   t.is(parsedToolError.reason, 'AGENCY_THRESHOLD_EXCEEDED')
-  t.is(parsedToolError.receiptHash, blockedFrame?.toolBlocked?.actionReceipt.receiptHash)
+  t.is(parsedToolError.receiptHash, parsedBlocked.toolBlocked?.actionReceipt.receiptHash)
+
+  // Negative schema test: toolCallback without actionReceipt is rejected
+  t.absent(
+    completionOrchestrateResponseSchema.safeParse({
+      type: 'completionOrchestrate',
+      turn: 0,
+      toolCallback: { callId: 'call-x', name: 'get_weather', arguments: {} }
+    }).success,
+    'toolCallback schema contract requires actionReceipt'
+  )
 
   // 2. Opt-in ACT policy allows permitted tool (with valid ActionReceipt) while blocking restricted tool per-call
   const selectiveGate = createActionGate({
@@ -186,7 +222,8 @@ test('completionOrchestrate bloqueia toolCallback não autorizado pelo ActionGat
   t.is(callbacks.length, 1, 'exactly one toolCallback frame emitted')
   t.is(blocked.length, 1, 'exactly one toolBlocked frame emitted')
 
-  const allowedReceipt = callbacks[0]?.toolCallback?.actionReceipt
+  const parsedCallback = completionOrchestrateResponseSchema.parse(callbacks[0])
+  const allowedReceipt = parsedCallback.toolCallback?.actionReceipt
   t.ok(allowedReceipt, 'toolCallback carries mandatory actionReceipt')
   t.is(allowedReceipt?.decision, 'allow')
   t.is(allowedReceipt?.reason, 'ALLOWED')
@@ -201,6 +238,11 @@ test('completionOrchestrate bloqueia toolCallback não autorizado pelo ActionGat
   t.is(blocked[0]?.toolBlocked?.name, 'exec_shell')
   t.is(blocked[0]?.toolBlocked?.reason, 'AGENCY_THRESHOLD_EXCEEDED')
   t.ok(verifyActionReceipt(blocked[0]?.toolBlocked?.actionReceipt), 'blocked tool receipt is valid')
+  t.not(
+    allowedReceipt?.contextDigest,
+    blocked[0]?.toolBlocked?.actionReceipt.contextDigest,
+    'each tool receipt is bound to its distinct call context'
+  )
 
   // 3. Forged ActionReceipt from a faulty custom gate fails closed with GATE_ERROR
   const forgedGate: ActionGateProtocol = {
@@ -319,24 +361,30 @@ test('completionOrchestrate bloqueia toolCallback não autorizado pelo ActionGat
     let sawReceipt: ActionReceipt | undefined
     let buffered = ''
     for await (const chunk of session.responseStream) {
-      buffered += chunk.toString()
-      for (const line of buffered.split('\n').slice(0, -1)) {
-        const frame = JSON.parse(line) as CompletionOrchestrateResponse
+      buffered += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+      let nl: number
+      while ((nl = buffered.indexOf('\n')) !== -1) {
+        const line = buffered.slice(0, nl).trim()
+        buffered = buffered.slice(nl + 1)
+        if (!line) continue
+        const frame = completionOrchestrateResponseSchema.parse(JSON.parse(line))
         if (frame.toolCallback) {
           sawReceipt = frame.toolCallback.actionReceipt
           session.requestStream.write(
             Buffer.from(
-              JSON.stringify({ callId: frame.toolCallback.callId, result: { ok: true } }) + '\n'
+              JSON.stringify({ callId: frame.toolCallback.callId, result: { ok: true } }) + '\n',
+              'utf8'
             )
           )
         }
       }
-      buffered = buffered.slice(buffered.lastIndexOf('\n') + 1)
     }
+    session.requestStream.end()
     t.ok(sawReceipt, 'duplex toolCallback carries ActionReceipt over the wire')
     t.ok(verifyActionReceipt(sawReceipt), 'wire toolCallback ActionReceipt passes verification')
   } finally {
     resetActionGate()
+    clearActionReceipts()
     unregisterModel('m-action-gate')
     await close()
     clearPlugins()

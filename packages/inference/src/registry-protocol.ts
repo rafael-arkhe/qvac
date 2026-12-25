@@ -3,13 +3,23 @@ import { sha256 } from '@noble/hashes/sha2.js'
 export const REGISTRY_PROTOCOL_VERSION = 1 as const
 export const ENFORCEMENT_MODE_FAIL_CLOSED = 'fail-closed' as const
 
+export const UNSAFE_ARTIFACT_EXTENSIONS = Object.freeze([
+  '.pkl',
+  '.pickle',
+  '.pt',
+  '.pth',
+  '.ckpt',
+  '.bin'
+] as const)
+
 export const REGISTRY_PROTOCOL_ERROR_CODES = Object.freeze({
   PROVENANCE_REQUIRED: 'ERR_MODEL_PROVENANCE_REQUIRED',
   PROVENANCE_INVALID: 'ERR_MODEL_PROVENANCE_INVALID',
   ALLOWED_INTERFACE_REQUIRED: 'ERR_ALLOWED_INTERFACE_REQUIRED',
   ALLOWED_INTERFACE_MISMATCH: 'ERR_ALLOWED_INTERFACE_MISMATCH',
   MODEL_NOT_REGISTERED: 'ERR_MODEL_NOT_REGISTERED',
-  CANONICAL_METADATA_INVALID: 'ERR_CANONICAL_METADATA_INVALID'
+  CANONICAL_METADATA_INVALID: 'ERR_CANONICAL_METADATA_INVALID',
+  UNSAFE_MODEL_FORMAT: 'UNSAFE_MODEL_FORMAT'
 } as const)
 
 export type RegistryProtocolErrorCode =
@@ -25,6 +35,24 @@ export class RegistryProtocolError extends TypeError {
     super(message)
     this.name = 'RegistryProtocolError'
     this.code = code
+  }
+}
+
+export function findUnsafeArtifactExtension(uriOrPath: string): string | null {
+  const stripped = uriOrPath.trim().split(/[?#]/)[0]?.toLowerCase() ?? ''
+  for (const ext of UNSAFE_ARTIFACT_EXTENSIONS) {
+    if (stripped.endsWith(ext)) return ext
+  }
+  return null
+}
+
+export function assertSafeArtifactPath(uriOrPath: string, fieldName = 'artifact'): void {
+  const unsafeExt = findUnsafeArtifactExtension(uriOrPath)
+  if (unsafeExt !== null) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_MODEL_FORMAT,
+      `UNSAFE_MODEL_FORMAT: ${fieldName} "${uriOrPath}" uses disallowed serialization extension "${unsafeExt}"`
+    )
   }
 }
 
@@ -295,6 +323,7 @@ export function validateModelProvenance(provenance: unknown): ModelProvenanceRec
       'provenance.sourceUri is required'
     )
   }
+  assertSafeArtifactPath(sourceUri, 'provenance.sourceUri')
   if (typeof artifactSha256 !== 'string' || !SHA256_HEX_RE.test(artifactSha256)) {
     throw new RegistryProtocolError(
       REGISTRY_PROTOCOL_ERROR_CODES.PROVENANCE_INVALID,
@@ -485,6 +514,11 @@ export class FailClosedModelRegistry {
       )
     }
 
+    assertSafeArtifactPath(record.modelId, 'modelId')
+    if (typeof record.source === 'string') {
+      assertSafeArtifactPath(record.source, 'source')
+    }
+
     const provenance = this.validateProvenance(record.provenance)
     const allowedInterface = this.validateAllowedInterface(
       record.allowed_interface,
@@ -515,12 +549,16 @@ export class FailClosedModelRegistry {
   }
 
   assertLoadAllowed(modelId: string, requestedInterface: string): CanonicalizedModelRecord {
+    assertSafeArtifactPath(modelId, 'modelId')
     const entry = this.records.get(modelId)
     if (!entry) {
       throw new RegistryProtocolError(
         REGISTRY_PROTOCOL_ERROR_CODES.MODEL_NOT_REGISTERED,
         `Model "${modelId}" is not registered with verified provenance`
       )
+    }
+    if (typeof entry.record.source === 'string') {
+      assertSafeArtifactPath(entry.record.source, 'source')
     }
     this.validateProvenance(entry.record.provenance)
     this.validateAllowedInterface(
