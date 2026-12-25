@@ -88,9 +88,14 @@ export {
   computeEmpiricalDeltas,
   computePairedStatistics,
   runAblationExperiment,
-  validateExperimentManifest
+  validateExperimentManifest,
+  runAblationManifest,
+  validateAblationManifest
 } from './core/ablation-harness.js'
-export type { DefaultContainmentOptions } from './core/ablation-harness.js'
+export type {
+  DefaultContainmentOptions,
+  AblationManifestRunOptions
+} from './core/ablation-harness.js'
 export { BatchOrchestrator } from './core/batch-orchestrator.js'
 export { ConsumerBase } from './core/consumer-base.js'
 export { StepInterpreter, StepIncompleteError } from './core/step-interpreter.js'
