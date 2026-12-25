@@ -333,14 +333,18 @@ test('response parser rejects malformed results', async (t) => {
 
 test('process public boundary contains only public codec functions', (t) => {
   t.alike(Object.keys(publicProcess).sort(), [
+    'CANONICAL_FIT_METADATA_SCHEMA_VERSION',
     'FIT_PROCESS_MAX_REQUEST_BYTES',
     'FIT_PROCESS_MAX_RESPONSE_BYTES',
     'FIT_PROCESS_PROTOCOL_VERSION',
     'FIT_PROCESS_PROTOCOL_VERSION_V2',
+    'canonicalizeFitMetadata',
     'encodeFitLlamaProcessRequest',
     'encodeFitProcessRequest',
+    'formatRegistryFitMetadata',
     'parseFitProcessResponse',
-    'resolveFitProcessRunnerPath'
+    'resolveFitProcessRunnerPath',
+    'toCanonicalRegistryFitMetadata'
   ])
   t.ok(packageJson.files.includes('process-runner.js'))
   t.ok(packageJson.files.includes('process-runner.d.ts'))

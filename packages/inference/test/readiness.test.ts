@@ -6,6 +6,10 @@ import path from 'bare-path'
 import { AbortController } from 'bare-abort-controller'
 import { z } from 'zod'
 import { send, stream, close } from '@/dispatch'
+import {
+  isFailClosedRegistryEnforcementEnabled,
+  setFailClosedRegistryEnforcement
+} from '@/registry'
 import { clearSessions, openSession } from '@/runtime/session-registry'
 import { getReadiness, watchReadiness } from '@/api/readiness'
 import { mintSessionToken } from '@/api/mint-session-token'
@@ -29,7 +33,8 @@ const FAILURE = 'native load failed'
 const modelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qvac-readiness-'))
 
 function modelFile(name: string): string {
-  const file = path.join(modelDir, name)
+  const safeName = name.endsWith('.bin') ? `${name.slice(0, -4)}.gguf` : name
+  const file = path.join(modelDir, safeName)
   fs.writeFileSync(file, '')
   return file
 }
@@ -77,12 +82,15 @@ function embeddingPlugin(control: LoadControl): QvacPlugin {
 }
 
 async function setup(t: { teardown(fn: () => Promise<void>): void }, control: LoadControl) {
+  const prevEnforcement = isFailClosedRegistryEnforcementEnabled()
+  setFailClosedRegistryEnforcement(false)
   await close()
   clearPlugins()
   registerPlugin(embeddingPlugin(control))
   t.teardown(async () => {
     await close()
     clearPlugins()
+    setFailClosedRegistryEnforcement(prevEnforcement)
   })
 }
 

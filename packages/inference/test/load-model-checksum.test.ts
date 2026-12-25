@@ -21,6 +21,10 @@ import { QWEN3_600M_INST_Q4 } from '@/models/registry/index'
 import { ERROR_CODES } from '@/schemas/errors'
 import { PROFILING_KEY, type Request } from '@/schemas/index'
 import { send } from '@/dispatch'
+import {
+  isFailClosedRegistryEnforcementEnabled,
+  setFailClosedRegistryEnforcement
+} from '@/registry'
 import { loadModel } from '@/api/load-model'
 import { unloadModel } from '@/api/unload-model'
 import { downloadAsset } from '@/api/download-asset'
@@ -276,9 +280,12 @@ test('resolve: the profile counts the time spent checking the hash after linking
 const FAKE_TYPE = 'checksum-fake'
 
 function useFakePlugin(t: { teardown(fn: () => void | Promise<void>): void }) {
+  const prevEnforcement = isFailClosedRegistryEnforcementEnabled()
+  setFailClosedRegistryEnforcement(false)
   registerPlugin(makeFakePlugin(FAKE_TYPE))
   t.teardown(() => {
     unregisterPlugin(FAKE_TYPE)
+    setFailClosedRegistryEnforcement(prevEnforcement)
   })
 }
 

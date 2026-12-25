@@ -6,6 +6,10 @@ import path from 'bare-path'
 import { z } from 'zod'
 
 import { close, send } from '@/dispatch'
+import {
+  isFailClosedRegistryEnforcementEnabled,
+  setFailClosedRegistryEnforcement
+} from '@/registry'
 import { handleLoadModel } from '@/handlers/load-model/handler'
 import { clearPlugins, registerPlugin, unregisterPlugin } from '@/plugins'
 import { deleteCache, getCacheFilePath, resolveCacheFilePath } from '@/plugins/ops/kv-cache-utils'
@@ -61,17 +65,23 @@ async function loadThroughDispatch(
   modelSrc: string,
   modelConfig: Record<string, unknown>
 ): Promise<string> {
-  const response = (await send({
-    type: 'loadModel',
-    modelSrc,
-    modelType: ModelType.llamacppCompletion,
-    modelConfig,
-    modelFitPolicy: 'off'
-  } as unknown as Request)) as LoadModelResponse
-  if (!response.success || !response.modelId) {
-    throw new Error(`load failed: ${response.error ?? 'no modelId'}`)
+  const prevEnforcement = isFailClosedRegistryEnforcementEnabled()
+  setFailClosedRegistryEnforcement(false)
+  try {
+    const response = (await send({
+      type: 'loadModel',
+      modelSrc,
+      modelType: ModelType.llamacppCompletion,
+      modelConfig,
+      modelFitPolicy: 'off'
+    } as unknown as Request)) as LoadModelResponse
+    if (!response.success || !response.modelId) {
+      throw new Error(`load failed: ${response.error ?? 'no modelId'}`)
+    }
+    return response.modelId
+  } finally {
+    setFailClosedRegistryEnforcement(prevEnforcement)
   }
-  return response.modelId
 }
 
 test('kvCacheIdentityConfig pins sent policy keys to their defaults and drops runtime-only keys', (t) => {

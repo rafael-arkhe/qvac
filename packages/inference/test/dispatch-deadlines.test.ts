@@ -6,6 +6,10 @@ import path from 'bare-path'
 import { z } from 'zod'
 import Buffer from 'bare-buffer'
 import { send, stream, duplex, close } from '@/dispatch'
+import {
+  isFailClosedRegistryEnforcementEnabled,
+  setFailClosedRegistryEnforcement
+} from '@/registry'
 import { transcribe } from '@/plugins/ops/transcribe'
 import { registerPlugin, clearPlugins } from '@/plugins'
 import {
@@ -298,6 +302,8 @@ test('loadModel fails with boundary "load" when the native load outlasts loadMs'
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qvac-load-deadline-'))
   const modelPath = path.join(dir, 'model.gguf')
   fs.writeFileSync(modelPath, '')
+  const prevEnforcement = isFailClosedRegistryEnforcementEnabled()
+  setFailClosedRegistryEnforcement(false)
   try {
     const error = await failure(
       send({
@@ -319,6 +325,7 @@ test('loadModel fails with boundary "load" when the native load outlasts loadMs'
     addonLog(2, 'after the unload')
     t.alike(addonLogs, ['during the load'], 'the unloaded model receives no further addon logs')
   } finally {
+    setFailClosedRegistryEnforcement(prevEnforcement)
     await close()
     clearPlugins()
     clearAllAddonLoggers()
