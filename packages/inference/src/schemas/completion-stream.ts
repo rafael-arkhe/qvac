@@ -598,6 +598,15 @@ export const completionOrchestrateRequestSchema = completionClientParamsBaseSche
     }
   })
 
+export const actionGateReasonSchema = z.enum([
+  'ALLOWED',
+  'AGENCY_THRESHOLD_EXCEEDED',
+  'INVALID_CONTEXT',
+  'INVALID_POLICY',
+  'UNKNOWN_ACTION',
+  'GATE_ERROR'
+])
+
 export const actionReceiptSchema = z
   .object({
     version: z.literal('1'),
@@ -605,14 +614,7 @@ export const actionReceiptSchema = z
     issuedAt: z.string().min(1),
     policyId: z.string().min(1),
     decision: z.enum(['allow', 'deny']),
-    reason: z.enum([
-      'ALLOWED',
-      'AGENCY_THRESHOLD_EXCEEDED',
-      'INVALID_CONTEXT',
-      'INVALID_POLICY',
-      'UNKNOWN_ACTION',
-      'GATE_ERROR'
-    ]),
+    reason: actionGateReasonSchema,
     action: z.string().min(1),
     origin: z.string().min(1),
     actorId: z.string().min(1),
@@ -625,17 +627,41 @@ export const actionReceiptSchema = z
   })
   .strict()
 
+export const toolCallbackFrameSchema = z
+  .object({
+    callId: z.string().describe('Correlates the upstream result line to this request.'),
+    name: z.string(),
+    arguments: z.record(z.string(), z.unknown()),
+    actionReceipt: actionReceiptSchema.describe(
+      'Verifiable ActionGate receipt authorizing this tool callback.'
+    )
+  })
+  .strict()
+
+export const toolBlockedFrameSchema = z
+  .object({
+    callId: z.string(),
+    name: z.string(),
+    reason: actionGateReasonSchema,
+    error: z.string(),
+    actionReceipt: actionReceiptSchema
+  })
+  .strict()
+
 /**
  * Downstream frame of the orchestrated completion duplex stream. Exactly one
  * payload field is set per frame:
  *
  * - `events` — pass-through of the inner completion turn's events (with
  *   `turn` identifying which generation pass they belong to).
- * - `toolCallback` — the worker is asking the CLIENT to run a tool. The
- *   client executes its registered handler and writes a JSON line
+ * - `toolCallback` — the worker is asking the CLIENT to run a tool after
+ *   `ActionGate` approval (carrying the mandatory verifiable `actionReceipt`).
+ *   The client executes its registered handler and writes a JSON line
  *   (`toolCallbackResultSchema`) up the request stream. The worker blocks
- *   this run (not the socket) until the matching `callId` arrives. Every
- *   callback carries a verifiable `actionReceipt` issued by `ActionGate`.
+ *   this run (not the socket) until the matching `callId` arrives.
+ * - `toolBlocked` — deterministic fail-closed notification emitted when
+ *   `ActionGate` denies a tool call (carrying the denial `actionReceipt`);
+ *   no `toolCallback` is emitted for that call.
  * - `done` — terminal frame; the loop ended (final answer produced, error,
  *   cancellation, or the `maxToolTurns` cap).
  */
@@ -644,17 +670,8 @@ export const completionOrchestrateResponseSchema = z
     type: z.literal('completionOrchestrate'),
     turn: z.number().int().nonnegative().optional(),
     events: z.array(completionEventSchema).optional(),
-    toolCallback: z
-      .object({
-        callId: z.string().describe('Correlates the upstream result line to this request.'),
-        name: z.string(),
-        arguments: z.record(z.string(), z.unknown()),
-        actionReceipt: actionReceiptSchema.describe(
-          'Verifiable ActionGate receipt authorizing this tool callback.'
-        )
-      })
-      .strict()
-      .optional(),
+    toolCallback: toolCallbackFrameSchema.optional(),
+    toolBlocked: toolBlockedFrameSchema.optional(),
     done: z.boolean().optional(),
     stopReason: z
       .literal('maxToolTurns')
@@ -666,6 +683,9 @@ export const completionOrchestrateResponseSchema = z
       )
   })
   .strict()
+
+export type ToolCallbackFrame = z.infer<typeof toolCallbackFrameSchema>
+export type ToolBlockedFrame = z.infer<typeof toolBlockedFrameSchema>
 
 /**
  * Upstream JSON line the client writes after running a tool callback.

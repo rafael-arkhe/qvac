@@ -86,6 +86,13 @@ export interface ActionGateProtocol {
   verifyReceipt(receipt: ActionReceipt): boolean
 }
 
+export interface OrchestrateActionGateOptions {
+  readonly actionGate?: ActionGateProtocol | undefined
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+  readonly actorId?: string | undefined
+  readonly origin?: string | undefined
+}
+
 export const DEFAULT_OPERATION_AGENCY_LEVELS: Readonly<Record<string, number>> = Object.freeze({
   // Level 0: observe (read-only)
   heartbeat: AGENCY_LEVEL.OBSERVE,
@@ -161,7 +168,7 @@ export const DEFAULT_OPERATION_AGENCY_LEVELS: Readonly<Record<string, number>> =
 
 export const DEFAULT_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = Object.freeze({
   policyId: 'qvac.action-gate.default.v1',
-  maxAgencyLevel: AGENCY_LEVEL.MUTATE,
+  maxAgencyLevel: AGENCY_LEVEL.INFER,
   operationLevels: DEFAULT_OPERATION_AGENCY_LEVELS,
   defaultUnknownActionLevel: AGENCY_LEVEL.PRIVILEGED,
   requireValidContext: true

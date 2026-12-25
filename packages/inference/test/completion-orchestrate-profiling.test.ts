@@ -5,6 +5,7 @@ import os from 'bare-os'
 import path from 'bare-path'
 import Buffer from 'bare-buffer'
 import { close, duplex } from '@/dispatch'
+import { AGENCY_LEVEL, DEFAULT_AGENCY_THRESHOLD_POLICY, createActionGate } from '@/action-gate'
 import { registerPlugin, clearPlugins } from '@/plugins'
 import { registerModel, unregisterModel, type AnyModel } from '@/runtime/model-registry'
 import { ModelType, PROFILING_KEY, type Request } from '@/schemas'
@@ -81,7 +82,11 @@ test('completionOrchestrate: per-call profiling reaches every model turn', async
       enumerable: false
     })
 
-    const session = await duplex(request)
+    const actGate = createActionGate({
+      ...DEFAULT_AGENCY_THRESHOLD_POLICY,
+      maxAgencyLevel: AGENCY_LEVEL.ACT
+    })
+    const session = await duplex(request, { actionGate: actGate })
     let buffered = ''
     for await (const chunk of session.responseStream) {
       buffered += chunk.toString()

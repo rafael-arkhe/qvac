@@ -7,6 +7,8 @@ import {
 } from 'node:http'
 
 import {
+  AGENCY_LEVEL,
+  canonicalStringify,
   createActionGate,
   enforceActionGate,
   verifyActionReceipt,
@@ -43,6 +45,17 @@ export type {
   GateDecision
 }
 
+export interface ProxyToolBlockedPayload {
+  readonly error: {
+    readonly message: string
+    readonly type: 'action_gate_denied'
+    readonly code: 'action_gate_denied'
+    readonly reason: ActionGateReason
+    readonly toolName: string
+    readonly receipt: ActionReceipt
+  }
+}
+
 export const DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = Object.freeze({
   policyId: 'qvac.opencode.action-gate.v1',
   maxAgencyLevel: 2,
@@ -52,6 +65,8 @@ export const DEFAULT_OPENCODE_AGENCY_THRESHOLD_POLICY: AgencyThresholdPolicy = O
     'opencode.request': 1,
     'opencode.host.startManagedServe': 1,
     'opencode.chat.tools': 2,
+    'opencode.chat.tool_call': 2,
+    'opencode.plugin.invoke': 2,
     'opencode.host.startManagedServe.tools': 2,
     'opencode.mutate': 3
   }),
@@ -198,32 +213,199 @@ function emitSplitResult(result: SplitResult, res: ServerResponse): void {
   }
 }
 
-function emitSSELine(line: string, split: ThinkSplitter, res: ServerResponse): void {
+interface ToolCallDeltaLike {
+  readonly index?: unknown
+  readonly id?: unknown
+  readonly function?: {
+    readonly name?: unknown
+    readonly arguments?: unknown
+  }
+}
+
+interface ToolCallState {
+  id?: string | undefined
+  name?: string | undefined
+  argumentsRaw: string
+}
+
+interface ToolMediationContext {
+  readonly gate: ActionGateProtocol
+  readonly requestContext: ActionContext
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+  readonly toolCallStates: Map<number, ToolCallState>
+  blocked: boolean
+}
+
+function canonicalizeToolArguments(raw: string): string {
+  if (raw.trim().length === 0) return ''
+  try {
+    return canonicalStringify(JSON.parse(raw) as unknown)
+  } catch {
+    return raw
+  }
+}
+
+function evaluateProxyToolCall(
+  toolCall: ToolCallDeltaLike,
+  fallbackIndex: number,
+  mediation: ToolMediationContext
+): { readonly decision: GateDecision; readonly toolName: string } {
+  const slot =
+    typeof toolCall.index === 'number' && Number.isInteger(toolCall.index) && toolCall.index >= 0
+      ? toolCall.index
+      : fallbackIndex
+  let state = mediation.toolCallStates.get(slot)
+  if (state === undefined) {
+    state = { argumentsRaw: '' }
+    mediation.toolCallStates.set(slot, state)
+  }
+  if (typeof toolCall.id === 'string' && toolCall.id.trim().length > 0) {
+    state.id = toolCall.id
+  }
+  if (typeof toolCall.function?.name === 'string' && toolCall.function.name.trim().length > 0) {
+    state.name = toolCall.function.name
+  }
+  if (typeof toolCall.function?.arguments === 'string') {
+    state.argumentsRaw += toolCall.function.arguments
+  }
+
+  const toolName = state.name ?? 'unknown'
+  const specificAction = `opencode.chat.tool_call:${toolName}`
+  const hasSpecificLevel =
+    mediation.gate?.policy?.operationLevels !== null &&
+    typeof mediation.gate?.policy?.operationLevels === 'object' &&
+    Object.prototype.hasOwnProperty.call(mediation.gate.policy.operationLevels, specificAction)
+
+  const toolContext: ActionContext = {
+    action: hasSpecificLevel ? specificAction : 'opencode.chat.tool_call',
+    origin: mediation.requestContext.origin,
+    actorId: mediation.requestContext.actorId,
+    agencyLevel: AGENCY_LEVEL.ACT,
+    ...(mediation.requestContext.sessionId !== undefined
+      ? { sessionId: mediation.requestContext.sessionId }
+      : {}),
+    ...(mediation.requestContext.requestId !== undefined
+      ? { requestId: mediation.requestContext.requestId }
+      : {}),
+    metadata: {
+      toolCallId: state.id,
+      toolCallIndex: slot,
+      toolName,
+      argumentsCanonical: canonicalizeToolArguments(state.argumentsRaw)
+    }
+  }
+
+  const decision = enforceActionGate(mediation.gate, toolContext, mediation.onActionReceipt)
+  return { decision, toolName }
+}
+
+function buildToolBlockedPayload(
+  decision: GateDecision,
+  toolName: string
+): ProxyToolBlockedPayload {
+  return {
+    error: {
+      message:
+        `FAIL_CLOSED: Tool call "${toolName}" denied by ActionGate (${decision.reason}): ` +
+        `agencyLevel=${decision.receipt.agencyLevel} maxAgencyLevel=${decision.receipt.maxAgencyLevel} ` +
+        `receipt=${decision.receipt.receiptId}`,
+      type: 'action_gate_denied',
+      code: 'action_gate_denied',
+      reason: decision.reason,
+      toolName,
+      receipt: decision.receipt
+    }
+  }
+}
+
+function extractChunkToolCalls(chunk: SSEChunk): ToolCallDeltaLike[] {
+  const choices = Array.isArray(chunk.choices) ? chunk.choices : []
+  const calls: ToolCallDeltaLike[] = []
+  for (const choice of choices) {
+    const delta = choice?.delta as { tool_calls?: unknown } | undefined
+    if (Array.isArray(delta?.tool_calls)) {
+      for (const tc of delta.tool_calls) {
+        if (tc !== null && typeof tc === 'object') calls.push(tc as ToolCallDeltaLike)
+      }
+    }
+  }
+  return calls
+}
+
+function mediateSSEChunk(
+  chunk: SSEChunk,
+  mediation: ToolMediationContext
+):
+  | { readonly blocked: true; readonly payload: ProxyToolBlockedPayload }
+  | { readonly blocked: false; readonly chunk: SSEChunk } {
+  const toolCalls = extractChunkToolCalls(chunk)
+  if (toolCalls.length === 0) return { blocked: false, chunk }
+
+  const receipts: ActionReceipt[] = []
+  for (let i = 0; i < toolCalls.length; i++) {
+    const { decision, toolName } = evaluateProxyToolCall(toolCalls[i]!, i, mediation)
+    if (!decision.allowed) {
+      return { blocked: true, payload: buildToolBlockedPayload(decision, toolName) }
+    }
+    receipts.push(decision.receipt)
+  }
+
+  return {
+    blocked: false,
+    chunk: {
+      ...chunk,
+      x_qvac_action_receipt: receipts[receipts.length - 1],
+      x_qvac_action_receipts: receipts
+    }
+  }
+}
+
+function emitSSELine(
+  line: string,
+  split: ThinkSplitter | undefined,
+  res: ServerResponse,
+  mediation: ToolMediationContext
+): boolean {
+  if (mediation.blocked) return false
   if (line.startsWith('data:')) {
     const payload = line.slice(5).trim()
     if (payload === '[DONE]') {
-      emitSplitResult(split.flush(), res)
+      if (split !== undefined) emitSplitResult(split.flush(), res)
       res.write('data: [DONE]\n\n')
-      return
+      return true
     }
     let chunk: SSEChunk
     try {
       chunk = JSON.parse(payload) as SSEChunk
     } catch {
       res.write(`${line}\n`)
-      return
+      return true
     }
-    for (const out of transformSSEChunk(chunk, split)) res.write(`data: ${JSON.stringify(out)}\n\n`)
+    const candidates = split !== undefined ? transformSSEChunk(chunk, split) : [chunk]
+    for (const candidate of candidates) {
+      const mediated = mediateSSEChunk(candidate, mediation)
+      if (mediated.blocked) {
+        mediation.blocked = true
+        res.write(`event: action_gate_denied\ndata: ${JSON.stringify(mediated.payload)}\n\n`)
+        res.write('data: [DONE]\n\n')
+        return false
+      }
+      res.write(`data: ${JSON.stringify(mediated.chunk)}\n\n`)
+    }
   } else if (line !== '') {
     res.write(`${line}\n`)
   }
+  return true
 }
 
 function pipeResponse(
   upstreamRes: IncomingMessage,
   res: ServerResponse,
   reqStart: number,
-  options: Pick<ProxyOptions, 'openAICompatTransforms' | 'logger'>,
+  options: Pick<ProxyOptions, 'openAICompatTransforms' | 'logger' | 'onActionReceipt'>,
+  gate: ActionGateProtocol,
+  requestContext: ActionContext,
+  isChatCompletion: boolean,
   receipt?: ActionReceipt
 ): void {
   upstreamRes.on('error', () => res.destroy())
@@ -234,36 +416,105 @@ function pipeResponse(
   if (receipt !== undefined) {
     outHeaders['x-qvac-receipt-hash'] = receipt.receiptHash
   }
-  const isSSE = (upstreamRes.headers['content-type'] ?? '').includes('text/event-stream')
-  if (options.openAICompatTransforms && isSSE) delete outHeaders['content-length']
-  res.writeHead(upstreamRes.statusCode ?? 502, outHeaders)
+  const contentType = upstreamRes.headers['content-type'] ?? ''
+  const isSSE = contentType.includes('text/event-stream')
 
-  if (!options.openAICompatTransforms || !isSSE) {
-    upstreamRes.on('end', () =>
+  if (isSSE) {
+    delete outHeaders['content-length']
+    res.writeHead(upstreamRes.statusCode ?? 502, outHeaders)
+    const split = options.openAICompatTransforms ? makeThinkSplitter() : undefined
+    const mediation: ToolMediationContext = {
+      gate,
+      requestContext,
+      onActionReceipt: options.onActionReceipt,
+      toolCallStates: new Map(),
+      blocked: false
+    }
+    let lineBuf = ''
+    upstreamRes.setEncoding('utf8')
+    upstreamRes.on('data', (str: string) => {
+      if (mediation.blocked) return
+      lineBuf += str
+      let nl: number
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl)
+        lineBuf = lineBuf.slice(nl + 1)
+        if (!emitSSELine(line, split, res, mediation)) {
+          upstreamRes.destroy()
+          res.end()
+          return
+        }
+      }
+    })
+    upstreamRes.on('end', () => {
+      if (mediation.blocked) {
+        if (!res.writableEnded) res.end()
+        return
+      }
+      if (lineBuf !== '' && !emitSSELine(lineBuf, split, res, mediation)) {
+        res.end()
+        return
+      }
+      if (split !== undefined) emitSplitResult(split.flush(), res)
+      res.end()
       options.logger.trace(`done total=${((Date.now() - reqStart) / 1000).toFixed(1)}s`)
-    )
-    upstreamRes.pipe(res)
+    })
     return
   }
 
-  const split = makeThinkSplitter()
-  let lineBuf = ''
-  upstreamRes.setEncoding('utf8')
-  upstreamRes.on('data', (str: string) => {
-    lineBuf += str
-    let nl: number
-    while ((nl = lineBuf.indexOf('\n')) !== -1) {
-      const line = lineBuf.slice(0, nl)
-      lineBuf = lineBuf.slice(nl + 1)
-      emitSSELine(line, split, res)
-    }
-  })
-  upstreamRes.on('end', () => {
-    if (lineBuf !== '') emitSSELine(lineBuf, split, res)
-    emitSplitResult(split.flush(), res)
-    res.end()
+  if (isChatCompletion && contentType.includes('application/json')) {
+    const chunks: Buffer[] = []
+    upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk))
+    upstreamRes.on('end', () => {
+      const body = Buffer.concat(chunks)
+      const mediation: ToolMediationContext = {
+        gate,
+        requestContext,
+        onActionReceipt: options.onActionReceipt,
+        toolCallStates: new Map(),
+        blocked: false
+      }
+      try {
+        const parsed = JSON.parse(body.toString('utf8')) as {
+          choices?: Array<{ message?: { tool_calls?: unknown } }>
+        }
+        const receipts: ActionReceipt[] = []
+        if (Array.isArray(parsed.choices)) {
+          for (const choice of parsed.choices) {
+            const toolCalls = choice?.message?.tool_calls
+            if (!Array.isArray(toolCalls)) continue
+            for (let i = 0; i < toolCalls.length; i++) {
+              const tc = toolCalls[i]
+              if (tc === null || typeof tc !== 'object') continue
+              const { decision } = evaluateProxyToolCall(tc as ToolCallDeltaLike, i, mediation)
+              if (!decision.allowed) {
+                rejectActionGateDenied(res, decision)
+                return
+              }
+              receipts.push(decision.receipt)
+            }
+          }
+        }
+        if (receipts.length > 0) {
+          outHeaders['x-qvac-tool-receipt-hash'] = receipts[receipts.length - 1]!.receiptHash
+        }
+      } catch {
+        // Non-JSON or malformed upstream body passes through unchanged when no tool_calls exist.
+      }
+      delete outHeaders['transfer-encoding']
+      outHeaders['content-length'] = String(body.length)
+      res.writeHead(upstreamRes.statusCode ?? 502, outHeaders)
+      res.end(body)
+      options.logger.trace(`done total=${((Date.now() - reqStart) / 1000).toFixed(1)}s`)
+    })
+    return
+  }
+
+  res.writeHead(upstreamRes.statusCode ?? 502, outHeaders)
+  upstreamRes.on('end', () =>
     options.logger.trace(`done total=${((Date.now() - reqStart) / 1000).toFixed(1)}s`)
-  })
+  )
+  upstreamRes.pipe(res)
 }
 
 interface ProxyError {
@@ -352,6 +603,8 @@ async function forwardToUpstream(
   upstream: Upstream,
   apiKey: string,
   options: ProxyOptions,
+  gate: ActionGateProtocol,
+  requestContext: ActionContext,
   receipt?: ActionReceipt
 ): Promise<number | undefined> {
   // A caller that gave up while queued must not start work: its `close` already
@@ -381,7 +634,16 @@ async function forwardToUpstream(
         proxyRes.on('end', () => finish(statusCode))
         proxyRes.on('close', () => finish(statusCode))
         proxyRes.on('error', () => finish(statusCode))
-        pipeResponse(proxyRes, res, reqStart, options, receipt)
+        pipeResponse(
+          proxyRes,
+          res,
+          reqStart,
+          options,
+          gate,
+          requestContext,
+          isInferenceRequest(req),
+          receipt
+        )
       }
     )
     const timer = setTimeout(() => {
@@ -416,6 +678,8 @@ function classifyProxyAction(req: IncomingMessage, rawBody: Buffer): ActionConte
     action = 'opencode.observe'
   } else if (method === 'DELETE' || method === 'PUT' || method === 'PATCH') {
     action = 'opencode.mutate'
+  } else if (url.includes('/plugins/') || url.includes('/pluginInvoke')) {
+    action = 'opencode.plugin.invoke'
   } else if (isInferenceRequest(req)) {
     action = 'opencode.chat.completions'
     if (rawBody.length > 0) {
@@ -462,9 +726,10 @@ function evaluateProxyActionGate(
   rawBody: Buffer,
   options: ProxyOptions,
   gate: ActionGateProtocol
-): GateDecision {
+): { readonly context: ActionContext; readonly decision: GateDecision } {
   const context = classifyProxyAction(req, rawBody)
-  return enforceActionGate(gate, context, options.onActionReceipt)
+  const decision = enforceActionGate(gate, context, options.onActionReceipt)
+  return { context, decision }
 }
 
 function rejectActionGateDenied(res: ServerResponse, decision: GateDecision): void {
@@ -508,7 +773,12 @@ async function handleRequest(
     return
   }
 
-  const gateDecision = evaluateProxyActionGate(req, rawBody, options, gate)
+  const { context: requestContext, decision: gateDecision } = evaluateProxyActionGate(
+    req,
+    rawBody,
+    options,
+    gate
+  )
   if (!gateDecision.allowed) {
     options.logger.trace(
       `403 ${req.method ?? '?'} ${req.url ?? '?'} action_gate=${gateDecision.reason} receipt=${gateDecision.receipt.receiptId}`
@@ -559,7 +829,18 @@ async function handleRequest(
 
   if (isInferenceRequest(req)) {
     await runInference(() =>
-      forwardToUpstream(req, res, body, reqStart, upstream, apiKey, options, gateDecision.receipt)
+      forwardToUpstream(
+        req,
+        res,
+        body,
+        reqStart,
+        upstream,
+        apiKey,
+        options,
+        gate,
+        requestContext,
+        gateDecision.receipt
+      )
     )
   } else {
     await forwardToUpstream(
@@ -570,6 +851,8 @@ async function handleRequest(
       upstream,
       apiKey,
       options,
+      gate,
+      requestContext,
       gateDecision.receipt
     )
   }

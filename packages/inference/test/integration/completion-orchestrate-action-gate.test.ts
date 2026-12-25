@@ -11,13 +11,12 @@ import {
   DEFAULT_OPERATION_AGENCY_LEVELS,
   createActionGate,
   verifyActionReceipt,
-  type ActionContext,
   type ActionGateProtocol,
   type ActionReceipt
 } from '@/action-gate'
-import { clearActionReceipts, close, duplex, resetActionGate, setActionGate } from '@/dispatch'
+import { clearActionReceipts, close, duplex, resetActionGate } from '@/dispatch'
 import { orchestrateCompletion } from '@/handlers/completion-orchestrate'
-import { clearPlugins, registerPlugin } from '@/plugins/registry'
+import { clearPlugins, registerPlugin } from '@/plugins'
 import { registerModel, unregisterModel, type AnyModel } from '@/runtime/model-registry'
 import {
   ModelType,
@@ -25,16 +24,16 @@ import {
   type CompletionOrchestrateRequest,
   type CompletionOrchestrateResponse,
   type CompletionStreamRequest,
-  type CompletionStreamResponse
-} from '@/schemas/index'
+  type CompletionStreamResponse,
+  type Request
+} from '@/schemas'
 
-env['HOME'] = path.join(os.tmpdir(), `qvac-inference-action-gate-test-${os.pid()}`)
+env['HOME'] = path.join(os.tmpdir(), `qvac-inference-action-gate-${os.pid()}`)
 
 function baseRequest(overrides: Partial<CompletionOrchestrateRequest> = {}) {
   return {
     type: 'completionOrchestrate',
     modelId: 'm-action-gate',
-    requestId: 'req-action-gate-1',
     history: [{ role: 'user', content: 'run tools' }],
     stream: true,
     ...overrides
@@ -45,27 +44,6 @@ function doneChunk(events: CompletionStreamResponse['events']): CompletionStream
   return { type: 'completionStream', events, done: true }
 }
 
-function contentTurn(text: string): CompletionStreamResponse {
-  return doneChunk([
-    { type: 'contentDelta', seq: 0, text },
-    { type: 'completionDone', seq: 1, stopReason: 'eos', raw: { fullText: text } }
-  ])
-}
-
-function multiToolTurn(
-  calls: readonly { id: string; name: string; arguments: Record<string, unknown> }[]
-): CompletionStreamResponse {
-  return doneChunk([
-    ...calls.map((call, seq) => ({ type: 'toolCall' as const, seq, call })),
-    {
-      type: 'completionDone',
-      seq: calls.length,
-      stopReason: 'eos',
-      raw: { fullText: calls.map((c) => `<call ${c.name}>`).join('') }
-    }
-  ])
-}
-
 async function collect(
   generator: AsyncGenerator<CompletionOrchestrateResponse>
 ): Promise<CompletionOrchestrateResponse[]> {
@@ -74,7 +52,7 @@ async function collect(
   return frames
 }
 
-test('pluginInvoke e pluginInvokeStream sao reclassificados para ACT mantendo maxAgencyLevel MUTATE', (t) => {
+test('pluginInvoke e pluginInvokeStream sao reclassificados para ACT com politica padrao INFER', (t) => {
   t.is(
     DEFAULT_OPERATION_AGENCY_LEVELS['pluginInvoke'],
     AGENCY_LEVEL.ACT,
@@ -92,159 +70,189 @@ test('pluginInvoke e pluginInvokeStream sao reclassificados para ACT mantendo ma
   )
   t.is(
     DEFAULT_AGENCY_THRESHOLD_POLICY.maxAgencyLevel,
-    AGENCY_LEVEL.MUTATE,
-    'DEFAULT_AGENCY_THRESHOLD_POLICY.maxAgencyLevel remains MUTATE for consumer compatibility'
+    AGENCY_LEVEL.INFER,
+    'DEFAULT_AGENCY_THRESHOLD_POLICY.maxAgencyLevel defaults to INFER so ACT/MUTATE require opt-in'
   )
 })
 
-test('completionOrchestrate exige aprovação do ActionGate e anexa ActionReceipt em cada toolCallback', async (t) => {
+test('completionOrchestrate bloqueia toolCallback não autorizado pelo ActionGate e anexa ActionReceipt válido quando permitido', async (t) => {
   clearActionReceipts()
   resetActionGate()
 
-  const evaluatedContexts: ActionContext[] = []
-  const observedReceipts: ActionReceipt[] = []
-  const baseGate = createActionGate(DEFAULT_AGENCY_THRESHOLD_POLICY)
-  const spyGate: ActionGateProtocol = {
-    policy: baseGate.policy,
-    evaluate(context) {
-      evaluatedContexts.push(context)
-      return baseGate.evaluate(context)
-    },
-    verifyReceipt: baseGate.verifyReceipt
-  }
+  // 1. Default policy (maxAgencyLevel = INFER) blocks toolCallback fail-closed without calling client reader
+  let defaultReaderCalled = false
+  const defaultReceipts: ActionReceipt[] = []
+  let defaultTurn = 0
+  const defaultHistories: CompletionStreamRequest['history'][] = []
 
-  let turn = 0
-  async function* runTurn(_request: CompletionStreamRequest) {
-    turn++
-    if (turn === 1) {
-      yield multiToolTurn([
-        { id: 'call-1', name: 'get_weather', arguments: { city: 'Sao Paulo' } },
-        { id: 'call-2', name: 'get_time', arguments: { tz: 'America/Sao_Paulo' } }
+  async function* defaultRunTurn(request: CompletionStreamRequest) {
+    defaultHistories.push(request.history)
+    defaultTurn++
+    if (defaultTurn === 1) {
+      yield doneChunk([
+        {
+          type: 'toolCall',
+          seq: 0,
+          call: { id: 'call-denied-1', name: 'get_weather', arguments: { city: 'Sao Paulo' } }
+        },
+        { type: 'completionDone', seq: 1, stopReason: 'eos', raw: { fullText: '<call>' } }
       ])
     } else {
-      yield contentTurn('24C, 15:00.')
+      yield doneChunk([
+        { type: 'contentDelta', seq: 0, text: 'blocked' },
+        { type: 'completionDone', seq: 1, stopReason: 'eos', raw: { fullText: 'blocked' } }
+      ])
     }
   }
 
-  const reader = {
-    async waitFor(callId: string) {
-      if (callId === 'call-1') return { callId, result: { temp: 24 } }
-      if (callId === 'call-2') return { callId, result: { time: '15:00' } }
-      throw new Error(`unexpected callId ${callId}`)
-    }
-  }
-
-  try {
-    const frames = await collect(
-      orchestrateCompletion(baseRequest(), runTurn, reader, {
-        actionGate: spyGate,
-        onActionReceipt: (receipt) => observedReceipts.push(receipt)
-      })
+  const defaultFrames = await collect(
+    orchestrateCompletion(
+      baseRequest({ requestId: 'req-default-deny' }),
+      defaultRunTurn,
+      {
+        async waitFor() {
+          defaultReaderCalled = true
+          return { callId: 'call-denied-1', result: 'should-not-run' }
+        }
+      },
+      { onActionReceipt: (receipt) => defaultReceipts.push(receipt) }
     )
+  )
 
-    const callbacks = frames.filter((frame) => frame.toolCallback !== undefined)
-    t.is(callbacks.length, 2, 'emits one toolCallback frame per model tool call')
-    t.is(evaluatedContexts.length, 2, 'ActionGate evaluated every toolCallback individually')
-    t.is(observedReceipts.length, 2, 'onActionReceipt received one receipt per toolCallback')
-
-    for (let i = 0; i < callbacks.length; i++) {
-      const frame = callbacks[i]!
-      const parsed = completionOrchestrateResponseSchema.parse(frame)
-      const receipt = parsed.toolCallback!.actionReceipt
-      t.ok(verifyActionReceipt(receipt), `callback #${i + 1} carries a verifiable ActionReceipt`)
-      t.is(receipt.decision, 'allow')
-      t.is(receipt.reason, 'ALLOWED')
-      t.is(receipt.action, 'toolCallback')
-      t.is(receipt.agencyLevel, AGENCY_LEVEL.ACT)
-      t.is(receipt.requestId, 'req-action-gate-1')
-      t.is(receipt.receiptHash, observedReceipts[i]!.receiptHash)
-    }
-
-    t.not(
-      callbacks[0]!.toolCallback!.actionReceipt.contextDigest,
-      callbacks[1]!.toolCallback!.actionReceipt.contextDigest,
-      'each toolCallback receipt is bound to its distinct tool call context'
-    )
-
-    // Negative test: schema rejects toolCallback without actionReceipt
-    t.absent(
-      completionOrchestrateResponseSchema.safeParse({
-        type: 'completionOrchestrate',
-        turn: 0,
-        toolCallback: { callId: 'call-x', name: 'get_weather', arguments: {} }
-      }).success,
-      'toolCallback contract requires actionReceipt'
-    )
-  } finally {
-    resetActionGate()
-    clearActionReceipts()
-  }
-})
-
-test('completionOrchestrate bloqueia toolCallback fail-closed quando ActionGate nega', async (t) => {
-  clearActionReceipts()
-  resetActionGate()
-
-  const inferOnlyGate = createActionGate({
-    ...DEFAULT_AGENCY_THRESHOLD_POLICY,
-    policyId: 'test.infer-only.v1',
-    maxAgencyLevel: AGENCY_LEVEL.INFER
-  })
-
-  let waitCalled = 0
-  async function* runTurn(_request: CompletionStreamRequest) {
-    yield multiToolTurn([{ id: 'call-blocked', name: 'delete_files', arguments: { path: '/' } }])
-  }
-  const reader = {
-    async waitFor(callId: string) {
-      waitCalled++
-      return { callId, result: 'should-not-run' }
-    }
-  }
-
-  const emittedFrames: CompletionOrchestrateResponse[] = []
-  let caught: unknown
-  try {
-    for await (const frame of orchestrateCompletion(baseRequest(), runTurn, reader, {
-      actionGate: inferOnlyGate
-    })) {
-      emittedFrames.push(frame)
-    }
-  } catch (error) {
-    caught = error
-  } finally {
-    resetActionGate()
-    clearActionReceipts()
-  }
-
-  t.ok(caught instanceof ActionGateDeniedError, 'throws ActionGateDeniedError when denied')
-  const denied = caught as ActionGateDeniedError
-  t.is(denied.decision.allowed, false)
-  t.is(denied.decision.reason, 'AGENCY_THRESHOLD_EXCEEDED')
-  t.is(denied.receipt.action, 'toolCallback')
-  t.is(denied.receipt.agencyLevel, AGENCY_LEVEL.ACT)
-  t.is(denied.receipt.maxAgencyLevel, AGENCY_LEVEL.INFER)
-  t.ok(verifyActionReceipt(denied.receipt), 'denial receipt is cryptographically valid')
+  t.is(defaultReaderCalled, false, 'denied toolCallback never waits on client execution')
   t.is(
-    emittedFrames.some((frame) => frame.toolCallback !== undefined),
+    defaultFrames.some((frame) => frame.toolCallback !== undefined),
     false,
     'no toolCallback frame is emitted when ActionGate denies'
   )
-  t.is(waitCalled, 0, 'reader.waitFor is never called for a denied toolCallback')
-})
+  const blockedFrame = defaultFrames.find((frame) => frame.toolBlocked !== undefined)
+  t.ok(blockedFrame?.toolBlocked, 'deterministic toolBlocked frame is emitted')
+  const parsedBlocked = completionOrchestrateResponseSchema.parse(blockedFrame)
+  t.is(parsedBlocked.toolBlocked?.callId, 'call-denied-1')
+  t.is(parsedBlocked.toolBlocked?.name, 'get_weather')
+  t.is(parsedBlocked.toolBlocked?.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+  t.is(parsedBlocked.toolBlocked?.actionReceipt.decision, 'deny')
+  t.is(parsedBlocked.toolBlocked?.actionReceipt.agencyLevel, AGENCY_LEVEL.ACT)
+  t.is(parsedBlocked.toolBlocked?.actionReceipt.maxAgencyLevel, AGENCY_LEVEL.INFER)
+  t.ok(
+    verifyActionReceipt(parsedBlocked.toolBlocked?.actionReceipt),
+    'denial ActionReceipt passes cryptographic verification'
+  )
+  t.is(defaultReceipts.length, 1, 'onActionReceipt received the denial receipt')
 
-test('completionOrchestrate falha fechado diante de ActionReceipt forjado no ActionGate', async (t) => {
-  clearActionReceipts()
-  resetActionGate()
+  const toolErrorHistoryMsg = defaultHistories[1]?.[2]
+  t.is(toolErrorHistoryMsg?.role, 'tool')
+  const parsedToolError = JSON.parse(String(toolErrorHistoryMsg?.content)) as {
+    code: string
+    reason: string
+    receiptHash: string
+  }
+  t.is(parsedToolError.code, 'ACTION_GATE_DENIED')
+  t.is(parsedToolError.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+  t.is(parsedToolError.receiptHash, parsedBlocked.toolBlocked?.actionReceipt.receiptHash)
 
+  // Negative schema test: toolCallback without actionReceipt is rejected
+  t.absent(
+    completionOrchestrateResponseSchema.safeParse({
+      type: 'completionOrchestrate',
+      turn: 0,
+      toolCallback: { callId: 'call-x', name: 'get_weather', arguments: {} }
+    }).success,
+    'toolCallback schema contract requires actionReceipt'
+  )
+
+  // 2. Opt-in ACT policy allows permitted tool (with valid ActionReceipt) while blocking restricted tool per-call
+  const selectiveGate = createActionGate({
+    ...DEFAULT_AGENCY_THRESHOLD_POLICY,
+    policyId: 'test.per-tool-act.v1',
+    maxAgencyLevel: AGENCY_LEVEL.ACT,
+    operationLevels: {
+      ...DEFAULT_OPERATION_AGENCY_LEVELS,
+      'toolCallback:exec_shell': AGENCY_LEVEL.PRIVILEGED
+    }
+  })
+
+  const invokedCalls: string[] = []
+  let selectiveTurn = 0
+  async function* selectiveRunTurn() {
+    selectiveTurn++
+    if (selectiveTurn === 1) {
+      yield doneChunk([
+        {
+          type: 'toolCall',
+          seq: 0,
+          call: {
+            id: 'call-allow-1',
+            name: 'get_weather',
+            arguments: { unit: 'c', city: 'Curitiba' }
+          }
+        },
+        {
+          type: 'toolCall',
+          seq: 1,
+          call: { id: 'call-deny-2', name: 'exec_shell', arguments: { cmd: 'rm -rf /' } }
+        },
+        { type: 'completionDone', seq: 2, stopReason: 'eos', raw: { fullText: '<calls>' } }
+      ])
+    } else {
+      yield doneChunk([
+        { type: 'contentDelta', seq: 0, text: 'done' },
+        { type: 'completionDone', seq: 1, stopReason: 'eos', raw: { fullText: 'done' } }
+      ])
+    }
+  }
+
+  const selectiveFrames = await collect(
+    orchestrateCompletion(
+      baseRequest({ requestId: 'req-selective-act' }),
+      selectiveRunTurn,
+      {
+        async waitFor(callId) {
+          invokedCalls.push(callId)
+          return { callId, result: { temp: 19 } }
+        }
+      },
+      { actionGate: selectiveGate }
+    )
+  )
+
+  t.alike(invokedCalls, ['call-allow-1'], 'only the permitted tool is dispatched to the client')
+  const callbacks = selectiveFrames.filter((frame) => frame.toolCallback !== undefined)
+  const blocked = selectiveFrames.filter((frame) => frame.toolBlocked !== undefined)
+  t.is(callbacks.length, 1, 'exactly one toolCallback frame emitted')
+  t.is(blocked.length, 1, 'exactly one toolBlocked frame emitted')
+
+  const parsedCallback = completionOrchestrateResponseSchema.parse(callbacks[0])
+  const allowedReceipt = parsedCallback.toolCallback?.actionReceipt
+  t.ok(allowedReceipt, 'toolCallback carries mandatory actionReceipt')
+  t.is(allowedReceipt?.decision, 'allow')
+  t.is(allowedReceipt?.reason, 'ALLOWED')
+  t.is(allowedReceipt?.agencyLevel, AGENCY_LEVEL.ACT)
+  t.is(allowedReceipt?.maxAgencyLevel, AGENCY_LEVEL.ACT)
+  t.ok(verifyActionReceipt(allowedReceipt), 'attached toolCallback ActionReceipt is valid')
+  t.absent(
+    verifyActionReceipt({ ...allowedReceipt, action: 'deleteCache' }),
+    'tampered toolCallback ActionReceipt fails verification'
+  )
+
+  t.is(blocked[0]?.toolBlocked?.name, 'exec_shell')
+  t.is(blocked[0]?.toolBlocked?.reason, 'AGENCY_THRESHOLD_EXCEEDED')
+  t.ok(verifyActionReceipt(blocked[0]?.toolBlocked?.actionReceipt), 'blocked tool receipt is valid')
+  t.not(
+    allowedReceipt?.contextDigest,
+    blocked[0]?.toolBlocked?.actionReceipt.contextDigest,
+    'each tool receipt is bound to its distinct call context'
+  )
+
+  // 3. Forged ActionReceipt from a faulty custom gate fails closed with GATE_ERROR
   const forgedGate: ActionGateProtocol = {
-    policy: DEFAULT_AGENCY_THRESHOLD_POLICY,
+    policy: { ...DEFAULT_AGENCY_THRESHOLD_POLICY, maxAgencyLevel: AGENCY_LEVEL.ACT },
     evaluate: () => ({
       allowed: true,
       reason: 'ALLOWED',
       receipt: {
         version: '1',
-        receiptId: 'forged-tool-callback',
+        receiptId: 'forged-tool-receipt',
         issuedAt: new Date().toISOString(),
         policyId: 'forged',
         decision: 'allow',
@@ -253,7 +261,7 @@ test('completionOrchestrate falha fechado diante de ActionReceipt forjado no Act
         origin: 'forged',
         actorId: 'forged',
         agencyLevel: AGENCY_LEVEL.ACT,
-        maxAgencyLevel: AGENCY_LEVEL.MUTATE,
+        maxAgencyLevel: AGENCY_LEVEL.ACT,
         contextDigest: '0'.repeat(64),
         receiptHash: '0'.repeat(64)
       }
@@ -261,101 +269,110 @@ test('completionOrchestrate falha fechado diante de ActionReceipt forjado no Act
     verifyReceipt: () => true
   }
 
-  let waitCalled = 0
-  async function* runTurn(_request: CompletionStreamRequest) {
-    yield multiToolTurn([{ id: 'call-forged', name: 'exec_cmd', arguments: { cmd: 'id' } }])
-  }
-  const reader = {
-    async waitFor(callId: string) {
-      waitCalled++
-      return { callId, result: 'should-not-run' }
-    }
-  }
-
-  const emittedFrames: CompletionOrchestrateResponse[] = []
-  let caught: unknown
-  try {
-    for await (const frame of orchestrateCompletion(baseRequest(), runTurn, reader, {
-      actionGate: forgedGate
-    })) {
-      emittedFrames.push(frame)
-    }
-  } catch (error) {
-    caught = error
-  } finally {
-    resetActionGate()
-    clearActionReceipts()
-  }
-
-  t.ok(caught instanceof ActionGateDeniedError, 'forged receipt triggers ActionGateDeniedError')
-  const denied = caught as ActionGateDeniedError
-  t.is(denied.decision.reason, 'GATE_ERROR')
-  t.ok(verifyActionReceipt(denied.receipt), 'fallback denial receipt is cryptographically valid')
-  t.is(
-    emittedFrames.some((frame) => frame.toolCallback !== undefined),
-    false,
-    'no toolCallback frame is emitted for a forged receipt'
+  let forgedReaderCalled = false
+  let forgedTurn = 0
+  const forgedFrames = await collect(
+    orchestrateCompletion(
+      baseRequest({ requestId: 'req-forged' }),
+      async function* () {
+        forgedTurn++
+        yield forgedTurn === 1
+          ? doneChunk([
+              {
+                type: 'toolCall',
+                seq: 0,
+                call: { id: 'call-forged', name: 'get_weather', arguments: {} }
+              },
+              { type: 'completionDone', seq: 1, stopReason: 'eos' }
+            ])
+          : doneChunk([{ type: 'completionDone', seq: 0, stopReason: 'eos' }])
+      },
+      {
+        async waitFor() {
+          forgedReaderCalled = true
+          return { callId: 'call-forged', result: null }
+        }
+      },
+      { actionGate: forgedGate }
+    )
   )
-  t.is(waitCalled, 0, 'reader.waitFor is never called for a forged receipt')
-})
 
-test('duplex completionOrchestrate anexa ActionReceipt verificavel em toolCallback de ponta a ponta', async (t) => {
+  t.is(forgedReaderCalled, false, 'forged receipt never reaches client tool execution')
+  const forgedBlocked = forgedFrames.find((frame) => frame.toolBlocked !== undefined)
+  t.is(forgedBlocked?.toolBlocked?.reason, 'GATE_ERROR')
+  t.ok(
+    verifyActionReceipt(forgedBlocked?.toolBlocked?.actionReceipt),
+    'fallback GATE_ERROR receipt is verifiable'
+  )
+
+  // 4. End-to-end duplex dispatch: default policy denies completionOrchestrate (ACT > INFER)
   clearPlugins()
-  clearActionReceipts()
-  resetActionGate()
-
-  let turn = 0
   registerPlugin({
     modelType: ModelType.llamacppCompletion,
-    displayName: 'ActionGate test completion',
-    addonPackage: '@qvac/test-addon',
+    displayName: 'ActionGate Orchestrate Test',
+    addonPackage: '@qvac/test-action-gate-orchestrate',
     loadConfigSchema: z.object({}),
     createModel() {
-      return { model: { load: async function () {} } }
+      return { model: { load: async () => {} } }
     },
     handlers: {
       completionStream: {
         requestSchema: z.any() as z.ZodType,
         responseSchema: z.any() as z.ZodType,
         streaming: true,
-        handler: async function* () {
-          turn++
-          yield turn === 1
-            ? multiToolTurn([
-                { id: 'duplex-call-1', name: 'get_weather', arguments: { city: 'Rio' } }
-              ])
-            : contentTurn('30C.')
+        handler: async function* (req: unknown) {
+          const isFirst = (req as { history: unknown[] }).history.length === 1
+          yield doneChunk(
+            isFirst
+              ? [
+                  {
+                    type: 'toolCall',
+                    seq: 0,
+                    call: { id: 'duplex-call-1', name: 'get_weather', arguments: { city: 'Rio' } }
+                  },
+                  { type: 'completionDone', seq: 1, stopReason: 'eos' }
+                ]
+              : [{ type: 'completionDone', seq: 0, stopReason: 'eos' }]
+          )
         }
       }
     }
   })
-
-  registerModel('m-duplex-action-gate', {
+  registerModel('m-action-gate', {
     model: {} as unknown as AnyModel,
-    path: '/tmp/m-duplex-action-gate.gguf',
+    path: '/tmp/m-action-gate.bin',
     config: {},
     modelType: ModelType.llamacppCompletion
   })
-  setActionGate(createActionGate(DEFAULT_AGENCY_THRESHOLD_POLICY))
 
   try {
-    const session = await duplex(baseRequest({ modelId: 'm-duplex-action-gate' }))
-    const frames: CompletionOrchestrateResponse[] = []
-    let buffer = ''
+    let defaultDuplexError: unknown
+    try {
+      await duplex(baseRequest() as unknown as Request)
+    } catch (error) {
+      defaultDuplexError = error
+    }
+    t.ok(
+      defaultDuplexError instanceof ActionGateDeniedError,
+      'default policy denies completionOrchestrate duplex dispatch (ACT > INFER)'
+    )
 
+    const session = await duplex(baseRequest() as unknown as Request, { actionGate: selectiveGate })
+    let sawReceipt: ActionReceipt | undefined
+    let buffered = ''
     for await (const chunk of session.responseStream) {
-      buffer += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+      buffered += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
       let nl: number
-      while ((nl = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, nl).trim()
-        buffer = buffer.slice(nl + 1)
+      while ((nl = buffered.indexOf('\n')) !== -1) {
+        const line = buffered.slice(0, nl).trim()
+        buffered = buffered.slice(nl + 1)
         if (!line) continue
         const frame = completionOrchestrateResponseSchema.parse(JSON.parse(line))
-        frames.push(frame)
         if (frame.toolCallback) {
+          sawReceipt = frame.toolCallback.actionReceipt
           session.requestStream.write(
             Buffer.from(
-              JSON.stringify({ callId: frame.toolCallback.callId, result: { temp: 30 } }) + '\n',
+              JSON.stringify({ callId: frame.toolCallback.callId, result: { ok: true } }) + '\n',
               'utf8'
             )
           )
@@ -363,18 +380,12 @@ test('duplex completionOrchestrate anexa ActionReceipt verificavel em toolCallba
       }
     }
     session.requestStream.end()
-
-    const callbacks = frames.filter((frame) => frame.toolCallback !== undefined)
-    t.is(callbacks.length, 1, 'duplex emitted one mediated toolCallback')
-    const receipt = callbacks[0]!.toolCallback!.actionReceipt
-    t.ok(verifyActionReceipt(receipt), 'duplex toolCallback carries a verifiable ActionReceipt')
-    t.is(receipt.action, 'toolCallback')
-    t.is(receipt.agencyLevel, AGENCY_LEVEL.ACT)
-    t.is(frames.at(-1)?.done, true, 'duplex orchestration completed cleanly')
+    t.ok(sawReceipt, 'duplex toolCallback carries ActionReceipt over the wire')
+    t.ok(verifyActionReceipt(sawReceipt), 'wire toolCallback ActionReceipt passes verification')
   } finally {
-    unregisterModel('m-duplex-action-gate')
     resetActionGate()
     clearActionReceipts()
+    unregisterModel('m-action-gate')
     await close()
     clearPlugins()
   }

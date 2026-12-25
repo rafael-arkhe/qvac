@@ -17,11 +17,16 @@ import type { ManagedRequestContext } from '@/runtime/request-registry'
 import { generateRandomRequestId } from '@/runtime/request-id'
 import {
   AGENCY_LEVEL,
-  enforceActionGate,
+  DEFAULT_AGENCY_THRESHOLD_POLICY,
+  canonicalStringify,
+  createActionReceipt,
   getActionGate,
+  recordActionReceipt,
+  verifyActionReceipt,
   type ActionContext,
   type ActionGateProtocol,
-  type ActionReceipt
+  type ActionReceipt,
+  type GateDecision
 } from '@/action-gate'
 
 const DEFAULT_MAX_TOOL_TURNS = 8
@@ -180,15 +185,60 @@ export interface OrchestrateCompletionOptions {
   readonly actionGate?: ActionGateProtocol | undefined
   readonly actionContext?: Partial<ActionContext> | undefined
   readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+  readonly actorId?: string | undefined
+  readonly origin?: string | undefined
 }
 
-function mediateToolCallback(
-  request: CompletionOrchestrateRequest,
+function failClosedToolDecision(
+  context: ActionContext,
+  policyId: string,
+  maxAgencyLevel: number
+): GateDecision {
+  const receipt = createActionReceipt({
+    policyId,
+    decision: 'deny',
+    reason: 'GATE_ERROR',
+    action: context.action || 'toolCallback',
+    origin: context.origin || 'qvac:completionOrchestrate',
+    actorId: context.actorId || 'owner',
+    sessionId: context.sessionId,
+    requestId: context.requestId,
+    agencyLevel:
+      typeof context.agencyLevel === 'number' &&
+      Number.isFinite(context.agencyLevel) &&
+      context.agencyLevel >= 0
+        ? context.agencyLevel
+        : AGENCY_LEVEL.ACT,
+    maxAgencyLevel,
+    metadata: context.metadata
+  })
+  return Object.freeze({ allowed: false, reason: 'GATE_ERROR', receipt })
+}
+
+function evaluateToolCallbackActionGate(
   call: { readonly id: string; readonly name: string; readonly arguments: Record<string, unknown> },
   turn: number,
+  request: Pick<CompletionOrchestrateRequest, 'sessionId' | 'requestId' | 'modelId'>,
   options?: OrchestrateCompletionOptions
-): ActionReceipt {
-  const gate = options?.actionGate ?? getActionGate()
+): GateDecision {
+  const gate: ActionGateProtocol = options?.actionGate ?? getActionGate()
+  const fallbackPolicyId =
+    typeof gate?.policy?.policyId === 'string' && gate.policy.policyId
+      ? gate.policy.policyId
+      : DEFAULT_AGENCY_THRESHOLD_POLICY.policyId
+  const fallbackMaxLevel =
+    typeof gate?.policy?.maxAgencyLevel === 'number' &&
+    Number.isFinite(gate.policy.maxAgencyLevel) &&
+    gate.policy.maxAgencyLevel >= 0
+      ? gate.policy.maxAgencyLevel
+      : 0
+
+  const specificAction = `toolCallback:${call.name}`
+  const hasSpecificLevel =
+    gate?.policy?.operationLevels !== null &&
+    typeof gate?.policy?.operationLevels === 'object' &&
+    Object.prototype.hasOwnProperty.call(gate.policy.operationLevels, specificAction)
+
   const override = options?.actionContext
   const hasOrigin =
     override !== undefined && Object.prototype.hasOwnProperty.call(override, 'origin')
@@ -200,9 +250,11 @@ function mediateToolCallback(
   const requestId = override?.requestId ?? request.requestId
 
   const context: ActionContext = {
-    action: 'toolCallback',
-    origin: (hasOrigin ? override.origin : 'qvac:completion-orchestrate') as string,
-    actorId: (hasActorId ? override.actorId : (sessionId ?? 'owner')) as string,
+    action: hasSpecificLevel ? specificAction : 'toolCallback',
+    origin: (hasOrigin
+      ? override.origin
+      : (options?.origin ?? 'qvac:completionOrchestrate')) as string,
+    actorId: (hasActorId ? override.actorId : (options?.actorId ?? sessionId ?? 'owner')) as string,
     agencyLevel: (hasAgencyLevel ? override.agencyLevel : AGENCY_LEVEL.ACT) as number,
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(requestId !== undefined ? { requestId } : {}),
@@ -210,25 +262,48 @@ function mediateToolCallback(
       ...(override?.metadata ?? {}),
       callId: call.id,
       toolName: call.name,
-      arguments: call.arguments,
+      argumentsCanonical: canonicalStringify(call.arguments),
       modelId: request.modelId,
       turn
     }
   }
 
-  return enforceActionGate(gate, context, {
-    onActionReceipt: options?.onActionReceipt,
-    defaultOrigin: 'qvac:completion-orchestrate'
-  })
+  let decision: GateDecision
+  try {
+    if (
+      gate === null ||
+      typeof gate !== 'object' ||
+      typeof gate.evaluate !== 'function' ||
+      typeof gate.verifyReceipt !== 'function'
+    ) {
+      decision = failClosedToolDecision(context, fallbackPolicyId, fallbackMaxLevel)
+    } else {
+      const evaluated = gate.evaluate(context)
+      const receiptValid =
+        evaluated !== null &&
+        typeof evaluated === 'object' &&
+        verifyActionReceipt(evaluated.receipt) &&
+        gate.verifyReceipt(evaluated.receipt) &&
+        evaluated.allowed === (evaluated.receipt.decision === 'allow') &&
+        (!evaluated.allowed || evaluated.receipt.action === context.action)
+      decision = receiptValid
+        ? evaluated
+        : failClosedToolDecision(context, fallbackPolicyId, fallbackMaxLevel)
+    }
+  } catch {
+    decision = failClosedToolDecision(context, fallbackPolicyId, fallbackMaxLevel)
+  }
+
+  recordActionReceipt(decision.receipt, options?.onActionReceipt)
+  return decision
 }
 
 /**
  * The orchestration core, pure over its collaborators so it unit-tests
  * without the plugin registry: runs completion turns, forwards their events
- * downstream, and when a turn requests tool calls, mediates each invocation
- * through `ActionGate`, emits `toolCallback` frames carrying a verifiable
- * `ActionReceipt`, and blocks on the client's results before starting the next
- * turn with the extended history.
+ * downstream, and when a turn requests tool calls, mediates each call through
+ * `ActionGate` before emitting `toolCallback` (with mandatory verifiable
+ * `actionReceipt`) or a deterministic fail-closed `toolBlocked` frame when denied.
  */
 export async function* orchestrateCompletion(
   request: CompletionOrchestrateRequest,
@@ -288,7 +363,38 @@ export async function* orchestrateCompletion(
         ]
         continue
       }
-      const actionReceipt = mediateToolCallback(request, call, turn, options)
+      const gateDecision = evaluateToolCallbackActionGate(call, turn, request, options)
+      if (!gateDecision.allowed) {
+        const errorMessage =
+          `FAIL_CLOSED: Tool "${call.name}" denied by ActionGate (${gateDecision.reason}): ` +
+          `agencyLevel=${gateDecision.receipt.agencyLevel} maxAgencyLevel=${gateDecision.receipt.maxAgencyLevel} ` +
+          `receipt=${gateDecision.receipt.receiptId}`
+        yield {
+          type: 'completionOrchestrate',
+          turn,
+          toolBlocked: {
+            callId: call.id,
+            name: call.name,
+            reason: gateDecision.reason,
+            error: errorMessage,
+            actionReceipt: gateDecision.receipt
+          }
+        }
+        history = [
+          ...history,
+          {
+            role: 'tool',
+            content: JSON.stringify({
+              error: errorMessage,
+              code: 'ACTION_GATE_DENIED',
+              reason: gateDecision.reason,
+              receiptId: gateDecision.receipt.receiptId,
+              receiptHash: gateDecision.receipt.receiptHash
+            })
+          }
+        ]
+        continue
+      }
       yield {
         type: 'completionOrchestrate',
         turn,
@@ -296,7 +402,7 @@ export async function* orchestrateCompletion(
           callId: call.id,
           name: call.name,
           arguments: call.arguments,
-          actionReceipt
+          actionReceipt: gateDecision.receipt
         }
       }
       let result: ToolCallbackResult
