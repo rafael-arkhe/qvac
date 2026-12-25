@@ -6,23 +6,34 @@
  *
  * This module does NOT touch OPUS or IndicTrans models.
  */
+export interface BergamotFetchHeaders {
+    get(name: string): string | null;
+}
 export interface BareFetchResponse {
     ok: boolean;
     status: number;
-    headers?: {
-        get(name: string): string | null;
-    };
+    headers?: BergamotFetchHeaders;
+    body?: AsyncIterable<Uint8Array> | null;
     arrayBuffer(): Promise<ArrayBuffer>;
     json(): Promise<unknown>;
 }
+export type BergamotFetchResponse = BareFetchResponse;
 export type BareFetch = (url: string, options?: {
     redirect?: string;
     follow?: number;
 }) => Promise<BareFetchResponse>;
+export type BergamotFetch = BareFetch;
 export interface DownloadBergamotOptions {
-    maxBytes?: number;
+    /** Custom fetch implementation (defaults to `bare-fetch`). */
     fetch?: BareFetch;
+    /** Maximum allowed byte size for each downloaded model file. */
+    maxFileBytes?: number;
+    /** Alias for `maxFileBytes`. */
+    maxBytes?: number;
 }
+export type BergamotDownloadOptions = DownloadBergamotOptions;
+/** Default maximum size (128 MiB) for a single downloaded Bergamot model artifact. */
+export declare const DEFAULT_MAX_FILE_BYTES: number;
 export declare const MAX_BERGAMOT_ARTIFACT_BYTES: number;
 /** Filenames expected for a Bergamot language pair. */
 export interface BergamotFileNames {
@@ -33,11 +44,16 @@ export interface BergamotFileNames {
 }
 export declare function normalizeBcp47Lang(lang: string): string;
 /**
+ * Computes lowercase hexadecimal SHA-256 digest of `bytes`.
+ */
+export declare function sha256Hex(bytes: Uint8Array): string;
+/**
  * Resolves a model artifact destination path safely inside `destDir`.
  * Rejects empty names, `.`/`..`, path separators, NUL bytes, and any resolved
  * path escaping `path.resolve(destDir)`.
  */
-export declare function resolveSafeModelDestPath(destDir: string, filename: string): string;
+export declare function resolveBergamotDestPath(destDir: string, filename: string): string;
+export declare const resolveSafeModelDestPath: typeof resolveBergamotDestPath;
 /**
  * Returns expected Bergamot model filenames for a language pair.
  * CJK target languages (zh, ja, ko) use separate src/trg vocabs.
@@ -64,4 +80,4 @@ export declare function downloadBergamotFromFirefox(srcLang: string, dstLang: st
  * @param destDir  Directory to store model files
  * @returns Resolved path to the model directory
  */
-export declare function ensureBergamotModelFiles(srcLang: string, dstLang: string, destDir: string): Promise<string>;
+export declare function ensureBergamotModelFiles(srcLang: string, dstLang: string, destDir: string, options?: BergamotDownloadOptions): Promise<string>;
