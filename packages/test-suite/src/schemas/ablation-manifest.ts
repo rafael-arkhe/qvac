@@ -1,5 +1,9 @@
 import { z } from 'zod'
-import { epistemicStatusSchema } from '../types/ablation-experiment.js'
+import {
+  commitShaSchema,
+  epistemicStatusSchema,
+  manifestSha256Schema
+} from '../types/ablation-experiment.js'
 
 export const ABLATION_MANIFEST_SCHEMA_VERSION = '1.0.0' as const
 export const DEFAULT_MIN_SEEDS = 20 as const
@@ -58,6 +62,8 @@ export const ablationManifestSchema = z
     schemaVersion: z.literal(ABLATION_MANIFEST_SCHEMA_VERSION),
     runId: z.string().min(1),
     runnerId: z.string().min(1),
+    commit_sha: commitShaSchema,
+    manifest_sha256: manifestSha256Schema,
     generatedAt: z.string().datetime(),
     epistemicStatus: epistemicStatusSchema,
     seedCount: z.number().int().positive(),
@@ -71,3 +77,4 @@ export const ablationManifestSchema = z
   .strict()
 
 export type AblationManifest = z.infer<typeof ablationManifestSchema>
+export type AblationManifestPayload = Omit<AblationManifest, 'manifest_sha256'>

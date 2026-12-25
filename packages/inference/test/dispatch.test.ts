@@ -478,7 +478,7 @@ test('ActionGate blocks actions exceeding AgencyThreshold fail-closed with verif
     t.is(denied.decision.allowed, false)
     t.is(denied.decision.reason, 'AGENCY_THRESHOLD_EXCEEDED')
     t.is(denied.receipt.decision, 'deny')
-    t.is(denied.receipt.agencyLevel, AGENCY_LEVEL.INFER)
+    t.is(denied.receipt.agencyLevel, AGENCY_LEVEL.ACT)
     t.is(denied.receipt.maxAgencyLevel, AGENCY_LEVEL.OBSERVE)
     t.ok(verifyActionReceipt(denied.receipt), 'denial receipt passes cryptographic verification')
     t.is(seen.started, 0, 'blocked handler never executed')

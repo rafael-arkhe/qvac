@@ -4,6 +4,7 @@ const test = require('brittle')
 const RegistryService = require('../../lib/registry-service')
 const {
   REGISTRY_PROTOCOL_ERROR_CODES,
+  UNSAFE_ARTIFACT_EXTENSIONS,
   failClosedAddModelRequestSchema,
   canonicalizeMetadata,
   computeCanonicalMetadataDigest,
@@ -322,5 +323,47 @@ test('registry protocol canonicalization, fit normalization, and assertLoadAllow
     t.fail('expected mismatch error')
   } catch (err) {
     t.is(err.code, REGISTRY_PROTOCOL_ERROR_CODES.ALLOWED_INTERFACE_MISMATCH)
+  }
+})
+
+test('registry protocol rejects unsafe artifact serialization extensions fail-closed', (t) => {
+  t.alike(UNSAFE_ARTIFACT_EXTENSIONS, ['.pkl', '.pickle', '.pt', '.pth', '.ckpt', '.bin'])
+  const protocol = createRegistryProtocol()
+
+  for (const ext of UNSAFE_ARTIFACT_EXTENSIONS) {
+    const unsafeUri = `https://huggingface.co/org/repo/resolve/${'b'.repeat(40)}/model${ext}`
+
+    try {
+      validateModelProvenance({ ...VALID_PROVENANCE, sourceUri: unsafeUri })
+      t.fail(`expected validateModelProvenance to reject ${ext}`)
+    } catch (err) {
+      t.is(err.code, REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_ARTIFACT_FORMAT)
+    }
+
+    t.absent(
+      failClosedAddModelRequestSchema.safeParse({
+        source: unsafeUri,
+        engine: 'llamacpp-completion',
+        licenseId: 'Apache-2.0',
+        provenance: VALID_PROVENANCE,
+        allowed_interface: 'llamacpp-completion'
+      }).success,
+      `failClosedAddModelRequestSchema rejects ${ext} source`
+    )
+
+    try {
+      protocol.registerModelRecord({
+        modelId: `unsafe-${ext}`,
+        source: unsafeUri,
+        engine: 'llamacpp-completion',
+        licenseId: 'Apache-2.0',
+        provenance: VALID_PROVENANCE,
+        allowed_interface: 'llamacpp-completion',
+        policy: VALID_POLICY
+      })
+      t.fail(`expected registerModelRecord to reject ${ext}`)
+    } catch (err) {
+      t.is(err.code, REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_ARTIFACT_FORMAT)
+    }
   }
 })
