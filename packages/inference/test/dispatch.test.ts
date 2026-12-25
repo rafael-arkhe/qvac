@@ -348,11 +348,19 @@ async function untilStarted(seen: { started: number }, count: number) {
   while (seen.started < count) await new Promise<void>((resolve) => setTimeout(resolve, 5))
 }
 
+const actGate = createActionGate({
+  ...DEFAULT_AGENCY_THRESHOLD_POLICY,
+  maxAgencyLevel: AGENCY_LEVEL.ACT
+})
+
 test('a transport abort cancels the running request', async function (t) {
   const seen = registerWaitingPlugin()
   const transport = new AbortController()
   try {
-    const running = send(waitInvoke('transport-running'), { signal: transport.signal })
+    const running = send(waitInvoke('transport-running'), {
+      signal: transport.signal,
+      actionGate: actGate
+    })
     await untilStarted(seen, 1)
 
     transport.abort(undefined)
@@ -370,7 +378,7 @@ test('a transport abort cancels a request that came without a request id', async
   const seen = registerWaitingPlugin()
   const transport = new AbortController()
   try {
-    const running = send(waitInvoke(), { signal: transport.signal })
+    const running = send(waitInvoke(), { signal: transport.signal, actionGate: actGate })
     await untilStarted(seen, 1)
 
     transport.abort(undefined)
@@ -390,11 +398,14 @@ test('a cancelled duplicate of a running request leaves the running one alone', 
   const duplicate = new AbortController()
   duplicate.abort(undefined)
   try {
-    const running = send(waitInvoke('transport-dup'), { signal: first.signal })
+    const running = send(waitInvoke('transport-dup'), {
+      signal: first.signal,
+      actionGate: actGate
+    })
     await untilStarted(seen, 1)
 
     await t.exception(
-      send(waitInvoke('transport-dup'), { signal: duplicate.signal }),
+      send(waitInvoke('transport-dup'), { signal: duplicate.signal, actionGate: actGate }),
       RequestIdConflictError as unknown as new () => Error
     )
     await new Promise<void>((resolve) => setTimeout(resolve, 20))
@@ -415,7 +426,7 @@ test('a transport abort before the request begins keeps its work from running', 
   transport.abort(undefined)
   try {
     await t.exception(
-      send(waitInvoke('transport-early'), { signal: transport.signal }),
+      send(waitInvoke('transport-early'), { signal: transport.signal, actionGate: actGate }),
       InferenceCancelled
     )
     t.is(seen.started, 0, 'the handler never ran')
@@ -478,7 +489,7 @@ test('ActionGate blocks actions exceeding AgencyThreshold fail-closed with verif
     t.is(denied.decision.allowed, false)
     t.is(denied.decision.reason, 'AGENCY_THRESHOLD_EXCEEDED')
     t.is(denied.receipt.decision, 'deny')
-    t.is(denied.receipt.agencyLevel, AGENCY_LEVEL.INFER)
+    t.is(denied.receipt.agencyLevel, AGENCY_LEVEL.ACT)
     t.is(denied.receipt.maxAgencyLevel, AGENCY_LEVEL.OBSERVE)
     t.ok(verifyActionReceipt(denied.receipt), 'denial receipt passes cryptographic verification')
     t.is(seen.started, 0, 'blocked handler never executed')

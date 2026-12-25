@@ -5,6 +5,7 @@ import {
   registeredToolWaits,
   ToolResultReader
 } from '@/handlers/completion-orchestrate'
+import { AGENCY_LEVEL, DEFAULT_AGENCY_THRESHOLD_POLICY, createActionGate } from '@/action-gate'
 import { getRequestRegistry } from '@/runtime/request-context'
 import { clearSessions, openSession } from '@/runtime/session-registry'
 import { SessionLimitExceededError } from '@/errors'
@@ -52,6 +53,13 @@ function stubReader(results: Record<string, unknown>) {
       return { callId, result: results[callId] }
     }
   }
+}
+
+const actGateOptions = {
+  actionGate: createActionGate({
+    ...DEFAULT_AGENCY_THRESHOLD_POLICY,
+    maxAgencyLevel: AGENCY_LEVEL.ACT
+  })
 }
 
 async function collect(
@@ -120,7 +128,12 @@ test('orchestrateCompletion: runs the tool loop and threads results into history
   }
 
   const frames = await collect(
-    orchestrateCompletion(baseRequest(), runTurn, stubReader({ 'call-1': { temp: 22 } }))
+    orchestrateCompletion(
+      baseRequest(),
+      runTurn,
+      stubReader({ 'call-1': { temp: 22 } }),
+      actGateOptions
+    )
   )
 
   t.is(turn, 2, 'a second generation turn ran after the tool result')
@@ -151,7 +164,7 @@ test('orchestrateCompletion: handler error is forwarded as the tool result', asy
     }
   }
 
-  await collect(orchestrateCompletion(baseRequest(), runTurn, reader))
+  await collect(orchestrateCompletion(baseRequest(), runTurn, reader, actGateOptions))
 
   t.is(seenHistories[1]?.[2]?.content, JSON.stringify({ error: 'tool exploded' }))
 })
@@ -169,7 +182,7 @@ test('orchestrateCompletion: maxToolTurns caps a tool-calling loop', async (t) =
   }
 
   const frames = await collect(
-    orchestrateCompletion(baseRequest({ maxToolTurns: 3 }), runTurn, reader)
+    orchestrateCompletion(baseRequest({ maxToolTurns: 3 }), runTurn, reader, actGateOptions)
   )
 
   t.is(turn, 3, 'stops at the cap')
@@ -194,7 +207,8 @@ test('orchestrateCompletion: threads the orchestrate requestId into each turn', 
     orchestrateCompletion(
       baseRequest({ requestId: 'orch-1' }),
       runTurn,
-      stubReader({ 'call-1': null })
+      stubReader({ 'call-1': null }),
+      actGateOptions
     )
   )
 
@@ -340,7 +354,12 @@ test('orchestrateCompletion: the next turn receives the original Unicode tool re
   }
   const reader = new ToolResultReader(input())
   try {
-    for await (const frame of orchestrateCompletion(baseRequest(), runTurn, reader)) {
+    for await (const frame of orchestrateCompletion(
+      baseRequest(),
+      runTurn,
+      reader,
+      actGateOptions
+    )) {
       if (frame.toolCallback) sendResult()
     }
     t.is(turn, 2, 'the loop continued after the callback')
@@ -403,7 +422,8 @@ test('orchestrateCompletion: a session close during a tool wait ends the complet
     for await (const frame of orchestrateCompletion(
       request,
       runTurn,
-      registeredToolWaits(reader, held)
+      registeredToolWaits(reader, held),
+      actGateOptions
     )) {
       frames.push(frame)
     }
@@ -442,7 +462,7 @@ test('orchestrateCompletion: a cancel between turns wins over a tool result alre
 
   await using held = await beginOrchestratedCompletion(request)
   const frames = await collect(
-    orchestrateCompletion(request, runTurn, registeredToolWaits(reader, held))
+    orchestrateCompletion(request, runTurn, registeredToolWaits(reader, held), actGateOptions)
   )
 
   t.is(turns, 1, 'no turn starts after the cancel')
@@ -490,7 +510,9 @@ test('orchestrateCompletion: a limited session’s completion keeps its place be
   }
   const request = baseRequest({ requestId: 'r-1', sessionId: 'L' })
   await using held = await beginOrchestratedCompletion(request)
-  const frames = collect(orchestrateCompletion(request, runTurn, registeredToolWaits(reader, held)))
+  const frames = collect(
+    orchestrateCompletion(request, runTurn, registeredToolWaits(reader, held), actGateOptions)
+  )
   while (turns < 1) await new Promise<void>((resolve) => setTimeout(resolve, 1))
 
   const refused = await registry
@@ -529,7 +551,7 @@ test('orchestrateCompletion: a model-wide completion cancel reaches a tool wait'
   const request = baseRequest({ requestId: 'r-1', sessionId: 'A' })
   await using held = await beginOrchestratedCompletion(request)
   const completion = collect(
-    orchestrateCompletion(request, runTurn, registeredToolWaits(reader, held))
+    orchestrateCompletion(request, runTurn, registeredToolWaits(reader, held), actGateOptions)
   )
   const registry = getRequestRegistry()
   while (!registry.get('r-1', 'A')) await new Promise<void>((resolve) => setTimeout(resolve, 1))
@@ -567,7 +589,8 @@ test('orchestrateCompletion: runs tool_search itself and never asks the client',
     orchestrateCompletion(
       baseRequest({ tools: [deferredTool] }),
       runTurn,
-      stubReader({ 'call-2': { url: 'https://example.invalid/1' } })
+      stubReader({ 'call-2': { url: 'https://example.invalid/1' } }),
+      actGateOptions
     )
   )
 
@@ -609,7 +632,8 @@ test('orchestrateCompletion: a caller-declared tool_search goes to the client wh
     orchestrateCompletion(
       baseRequest({ tools: [ownSearch] }),
       runTurn,
-      stubReader({ 'call-1': { hits: 1 } })
+      stubReader({ 'call-1': { hits: 1 } }),
+      actGateOptions
     )
   )
 

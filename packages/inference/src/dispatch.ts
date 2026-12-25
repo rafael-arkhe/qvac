@@ -69,7 +69,8 @@ import {
   type ActionContext,
   type ActionGateProtocol,
   type ActionReceipt,
-  type GateDecision
+  type GateDecision,
+  type OrchestrateActionGateOptions
 } from '@/action-gate'
 
 // The dispatch seam. Public operations in `api/` build a typed request and call
@@ -760,8 +761,21 @@ export async function duplex<T extends Request>(
 
   const duplexHandler = entry.handler as (
     req: Request,
-    input: AsyncIterable<Buffer>
+    input: AsyncIterable<Buffer>,
+    gateOptions?: OrchestrateActionGateOptions
   ) => AsyncGenerator<Response>
+
+  const gateOptions: OrchestrateActionGateOptions | undefined =
+    options?.actionGate !== undefined ||
+    options?.onActionReceipt !== undefined ||
+    options?.actionContext !== undefined
+      ? {
+          actionGate: options?.actionGate,
+          onActionReceipt: options?.onActionReceipt,
+          actorId: options?.actionContext?.actorId,
+          origin: options?.actionContext?.origin
+        }
+      : undefined
 
   const unbindTransportSignal = bindTransportSignal(processed, options?.signal)
   const deadline = openDeadline(processed, true)
@@ -773,7 +787,7 @@ export async function duplex<T extends Request>(
   void (async () => {
     try {
       const responses = streamWithinDeadline(
-        duplexHandler(processed, handlerInput),
+        duplexHandler(processed, handlerInput, gateOptions),
         deadline?.clock
       )
       for await (const response of responses) {
