@@ -63,9 +63,13 @@ export interface AblationHarnessExecutor {
   executeTrial(context: AblationTrialContext): AblationTrialMetrics | Promise<AblationTrialMetrics>
 }
 
-const commitShaSchema = z
+export const commitShaSchema = z
   .string()
   .regex(/^[0-9a-f]{7,40}$/i, 'commit_sha must be a valid 7-40 character hexadecimal Git SHA')
+
+export const manifestSha256Schema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, 'manifest SHA-256 digest must be a 64-hex string')
 
 const metadataValueSchema = z.union([z.string(), z.number(), z.boolean()])
 
@@ -168,7 +172,7 @@ export const experimentManifestSchema = z.object({
   experimentId: z.string().min(1),
   description: z.string().min(1),
   commit_sha: commitShaSchema,
-  manifestDigest: z.string().regex(/^[0-9a-f]{64}$/, 'manifestDigest must be a 64-hex SHA-256'),
+  manifestDigest: manifestSha256Schema,
   generatedAt: z.string().datetime(),
   epistemicStatus: epistemicStatusSchema,
   seeds: z.array(z.number().int()).min(1),
