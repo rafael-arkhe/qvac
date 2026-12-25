@@ -1,0 +1,31 @@
+name: DORA Metrics
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      windows:
+        description: "Janelas móveis em dias separadas por espaço"
+        type: string
+        default: "7 30"
+
+concurrency:
+  group: caller-dora-metrics-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  dora-metrics:
+    name: Collect DORA Metrics (qvac)
+    uses: rafael-arkhe/arkhe/.github/workflows/reusable-dora-metrics.yml@8c9a8a21d849eb4d67f1127fbc646dcda368e24c # main
+    with:
+      repositories: rafael-arkhe/qvac
+      windows: ${{ inputs.windows || '7 30' }}
+      hub_ref: 8c9a8a21d849eb4d67f1127fbc646dcda368e24c
+      artifact_name: dora-report-qvac.v1
+    secrets:
+      DORA_METRICS_READ_TOKEN: ${{ secrets.DORA_METRICS_READ_TOKEN }}
+      GUARDRAIL_HUB_READ_TOKEN: ${{ secrets.GUARDRAIL_HUB_READ_TOKEN }}
