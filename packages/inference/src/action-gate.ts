@@ -140,12 +140,13 @@ export const DEFAULT_OPERATION_AGENCY_LEVELS: Readonly<Record<string, number>> =
   worldStepStream: AGENCY_LEVEL.INFER,
   worldSceneStream: AGENCY_LEVEL.INFER,
   classify: AGENCY_LEVEL.INFER,
-  pluginInvoke: AGENCY_LEVEL.INFER,
-  pluginInvokeStream: AGENCY_LEVEL.INFER,
   vla: AGENCY_LEVEL.INFER,
 
-  // Level 2: act (agentic orchestration, tool execution, finetuning, RPC servers)
+  // Level 2: act (agentic orchestration, tool execution, plugin invocation, finetuning, RPC servers)
   completionOrchestrate: AGENCY_LEVEL.ACT,
+  toolCallback: AGENCY_LEVEL.ACT,
+  pluginInvoke: AGENCY_LEVEL.ACT,
+  pluginInvokeStream: AGENCY_LEVEL.ACT,
   finetune: AGENCY_LEVEL.ACT,
   startRpcServer: AGENCY_LEVEL.ACT,
   stopRpcServer: AGENCY_LEVEL.ACT,
@@ -585,4 +586,132 @@ export function createActionGate(
     evaluate,
     verifyReceipt: verifyActionReceipt
   })
+}
+
+const MAX_RECEIPT_HISTORY = 256
+const defaultActionGate: ActionGateProtocol = createActionGate(DEFAULT_AGENCY_THRESHOLD_POLICY)
+let activeActionGate: ActionGateProtocol = defaultActionGate
+const actionReceipts: ActionReceipt[] = []
+
+export function recordActionReceipt(
+  receipt: ActionReceipt,
+  onActionReceipt?: (receipt: ActionReceipt) => void
+): void {
+  actionReceipts.push(receipt)
+  if (actionReceipts.length > MAX_RECEIPT_HISTORY) {
+    actionReceipts.splice(0, actionReceipts.length - MAX_RECEIPT_HISTORY)
+  }
+  onActionReceipt?.(receipt)
+}
+
+export function getActionGate(): ActionGateProtocol {
+  return activeActionGate
+}
+
+export function setActionGate(gate: ActionGateProtocol): void {
+  if (
+    gate === null ||
+    typeof gate !== 'object' ||
+    typeof gate.evaluate !== 'function' ||
+    typeof gate.verifyReceipt !== 'function'
+  ) {
+    throw new TypeError('ActionGate must implement ActionGateProtocol')
+  }
+  activeActionGate = gate
+}
+
+export function resetActionGate(): void {
+  activeActionGate = defaultActionGate
+}
+
+export function getLastActionReceipt(): ActionReceipt | undefined {
+  return actionReceipts[actionReceipts.length - 1]
+}
+
+export function getActionReceipts(): readonly ActionReceipt[] {
+  return [...actionReceipts]
+}
+
+export function clearActionReceipts(): void {
+  actionReceipts.length = 0
+}
+
+function failClosedGateDecision(
+  context: ActionContext,
+  policyId: string,
+  maxAgencyLevel: number,
+  defaultOrigin: string
+): GateDecision {
+  const receipt = createActionReceipt({
+    policyId,
+    decision: 'deny',
+    reason: 'GATE_ERROR',
+    action: typeof context.action === 'string' && context.action ? context.action : 'unknown',
+    origin: typeof context.origin === 'string' && context.origin ? context.origin : defaultOrigin,
+    actorId: typeof context.actorId === 'string' && context.actorId ? context.actorId : 'unknown',
+    sessionId: context.sessionId,
+    requestId: context.requestId,
+    agencyLevel:
+      typeof context.agencyLevel === 'number' &&
+      Number.isFinite(context.agencyLevel) &&
+      context.agencyLevel >= 0
+        ? context.agencyLevel
+        : AGENCY_LEVEL.PRIVILEGED,
+    maxAgencyLevel,
+    metadata: context.metadata
+  })
+  return Object.freeze({ allowed: false, reason: 'GATE_ERROR', receipt })
+}
+
+export function enforceActionGate(
+  gate: ActionGateProtocol,
+  context: ActionContext,
+  options?: {
+    readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+    readonly defaultOrigin?: string | undefined
+  }
+): ActionReceipt {
+  const defaultOrigin = options?.defaultOrigin ?? 'qvac:action-gate'
+  const fallbackPolicyId =
+    typeof gate?.policy?.policyId === 'string' && gate.policy.policyId
+      ? gate.policy.policyId
+      : DEFAULT_AGENCY_THRESHOLD_POLICY.policyId
+  const fallbackMaxLevel =
+    typeof gate?.policy?.maxAgencyLevel === 'number' &&
+    Number.isFinite(gate.policy.maxAgencyLevel) &&
+    gate.policy.maxAgencyLevel >= 0
+      ? gate.policy.maxAgencyLevel
+      : 0
+
+  let decision: GateDecision
+  try {
+    if (
+      gate === null ||
+      typeof gate !== 'object' ||
+      typeof gate.evaluate !== 'function' ||
+      typeof gate.verifyReceipt !== 'function'
+    ) {
+      decision = failClosedGateDecision(context, fallbackPolicyId, fallbackMaxLevel, defaultOrigin)
+    } else {
+      const evaluated = gate.evaluate(context)
+      const receiptValid =
+        evaluated !== null &&
+        typeof evaluated === 'object' &&
+        verifyActionReceipt(evaluated.receipt) &&
+        gate.verifyReceipt(evaluated.receipt) &&
+        evaluated.allowed === (evaluated.receipt.decision === 'allow') &&
+        (!evaluated.allowed || evaluated.receipt.action === context.action)
+      decision = receiptValid
+        ? evaluated
+        : failClosedGateDecision(context, fallbackPolicyId, fallbackMaxLevel, defaultOrigin)
+    }
+  } catch {
+    decision = failClosedGateDecision(context, fallbackPolicyId, fallbackMaxLevel, defaultOrigin)
+  }
+
+  recordActionReceipt(decision.receipt, options?.onActionReceipt)
+  if (!decision.allowed) {
+    throw new ActionGateDeniedError(decision)
+  }
+  return decision.receipt
 }

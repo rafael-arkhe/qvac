@@ -24,6 +24,8 @@ export type {
 
 // Schema exports (for validation)
 export {
+  commitShaSchema,
+  manifestSha256Schema,
   epistemicStatusSchema,
   ablationConditionKindSchema,
   ablationExperimentConfigSchema,
@@ -38,7 +40,6 @@ export {
   ABLATION_MANIFEST_SCHEMA_VERSION,
   DEFAULT_MIN_SEEDS,
   commitSha40Schema,
-  manifestSha256Schema,
   mechanismSuiteSchema,
   ablationHooksSchema,
   ablationRegimeResultSchema,
@@ -55,7 +56,8 @@ export type {
   AblationRegimeResult,
   AblationComparison,
   AblationVerdict,
-  AblationManifest
+  AblationManifest,
+  AblationManifestPayload
 } from './schemas/ablation-manifest.js'
 export { runAblation } from './cli/commands/ablation-run.js'
 export type { AblationRunOptions, AblationCliOptions } from './cli/commands/ablation-run.js'
@@ -93,9 +95,15 @@ export {
   runAblationSuite,
   runAblationSuiteSync,
   runAblationExperiment,
-  validateExperimentManifest
+  validateExperimentManifest,
+  runAblationManifest,
+  validateAblationManifest
 } from './core/ablation-harness.js'
-export type { AblationSuiteOptions, AblationSyncRunnerOptions } from './core/ablation-harness.js'
+export type {
+  AblationManifestRunOptions,
+  AblationSuiteOptions,
+  AblationSyncRunnerOptions
+} from './core/ablation-harness.js'
 export {
   QVAC_MECHANISM_SUITES,
   createActionGateExperimentExecutor,

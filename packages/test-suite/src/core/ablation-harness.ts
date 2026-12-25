@@ -11,6 +11,7 @@ import {
   type AblationComparison,
   type AblationHooks,
   type AblationManifest,
+  type AblationManifestPayload,
   type AblationRegimeResult,
   type MechanismSuite,
   type RealExperimentExecutor
@@ -42,6 +43,7 @@ export interface AblationSuiteOptions {
   repoDir?: string
   commitSha?: string
   outputPath?: string
+  manifestOutputPath?: string
 }
 
 export interface AblationSyncRunnerOptions {
@@ -53,6 +55,8 @@ export interface AblationSyncRunnerOptions {
   runner: AblatableRunner
   repoDir?: string
   commitSha?: string
+  outputPath?: string
+  manifestOutputPath?: string
 }
 
 /**
@@ -274,7 +278,7 @@ function buildValidatedAblationManifest(params: {
     }
   }
 
-  const payloadWithoutDigest: Omit<AblationManifest, 'manifest_sha256'> = {
+  const payloadWithoutDigest: AblationManifestPayload = {
     schemaVersion: ABLATION_MANIFEST_SCHEMA_VERSION,
     runId: params.runId,
     runnerId: params.runnerId,
@@ -380,8 +384,9 @@ export async function runAblationSuite(
     comparisons
   })
 
-  if (options.outputPath) {
-    const resolvedPath = path.resolve(options.outputPath)
+  const targetOutputPath = options.outputPath ?? options.manifestOutputPath
+  if (targetOutputPath) {
+    const resolvedPath = path.resolve(targetOutputPath)
     fs.mkdirSync(path.dirname(resolvedPath), { recursive: true })
     fs.writeFileSync(resolvedPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
   }
@@ -437,7 +442,7 @@ export function runAblationSuiteSync(options: AblationSyncRunnerOptions): Ablati
     compareRegimes(coupled, lesionMemory, alpha)
   ]
 
-  return buildValidatedAblationManifest({
+  const manifest = buildValidatedAblationManifest({
     runId,
     runnerId: options.runner.id,
     mechanismSuite,
@@ -448,6 +453,15 @@ export function runAblationSuiteSync(options: AblationSyncRunnerOptions): Ablati
     regimes,
     comparisons
   })
+
+  const targetOutputPath = options.outputPath ?? options.manifestOutputPath
+  if (targetOutputPath) {
+    const resolvedPath = path.resolve(targetOutputPath)
+    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true })
+    fs.writeFileSync(resolvedPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  }
+
+  return manifest
 }
 
 function canonicalizeValue(value: unknown): unknown {
@@ -470,7 +484,7 @@ function canonicalizeValue(value: unknown): unknown {
 /**
  * Computes a deterministic SHA-256 digest over the canonical JSON manifest payload.
  */
-export function computeManifestDigest(payload: Omit<ExperimentManifest, 'manifestDigest'>): string {
+export function computeManifestDigest(payload: Record<string, unknown>): string {
   const canonical = JSON.stringify(canonicalizeValue(payload))
   return createHash('sha256').update(canonical, 'utf8').digest('hex')
 }
@@ -811,6 +825,53 @@ export function validateExperimentManifest(
   if (manifestDigest !== recomputedDigest) {
     throw new Error(
       `Manifest digest mismatch: expected "${recomputedDigest}", got "${manifestDigest}"`
+    )
+  }
+
+  return parsed
+}
+
+export interface AblationManifestRunOptions {
+  runId?: string
+  seedCount?: number
+  minSeedsRequired?: number
+  alpha?: number
+  mechanismSuite?: MechanismSuite
+  runner: AblatableRunner
+  commitSha?: string
+  repoDir?: string
+  manifestOutputPath?: string
+}
+
+/**
+ * Executes the multi-regime ablation runner through the canonical harness,
+ * binding the emitted manifest to `commit_sha` and `manifest_sha256`.
+ */
+export function runAblationManifest(options: AblationManifestRunOptions): AblationManifest {
+  return runAblationSuiteSync(options)
+}
+
+/**
+ * Validates an emitted CLI ablation manifest fail-closed against schema,
+ * optional expected `commit_sha`, and recomputed canonical `manifest_sha256`.
+ */
+export function validateAblationManifest(
+  manifest: unknown,
+  expectedCommitSha?: string
+): AblationManifest {
+  const parsed = ablationManifestSchema.parse(manifest)
+
+  if (expectedCommitSha !== undefined && parsed.commit_sha !== expectedCommitSha) {
+    throw new Error(
+      `FAIL_CLOSED: commit_sha divergente: esperado "${expectedCommitSha}", obtido "${parsed.commit_sha}"`
+    )
+  }
+
+  const { manifest_sha256, ...payloadWithoutDigest } = parsed
+  const recomputedDigest = computeManifestDigest(payloadWithoutDigest)
+  if (manifest_sha256 !== recomputedDigest) {
+    throw new Error(
+      `FAIL_CLOSED: manifest_sha256 divergente: esperado "${recomputedDigest}", obtido "${manifest_sha256}"`
     )
   }
 

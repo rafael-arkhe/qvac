@@ -15,6 +15,14 @@ import { executeToolSearch, TOOL_SEARCH_NAME } from '@/utils/tools/defer'
 import { getRequestRegistry } from '@/runtime/request-context'
 import type { ManagedRequestContext } from '@/runtime/request-registry'
 import { generateRandomRequestId } from '@/runtime/request-id'
+import {
+  AGENCY_LEVEL,
+  enforceActionGate,
+  getActionGate,
+  type ActionContext,
+  type ActionGateProtocol,
+  type ActionReceipt
+} from '@/action-gate'
 
 const DEFAULT_MAX_TOOL_TURNS = 8
 
@@ -168,17 +176,65 @@ type RunTurn = (
   request: CompletionStreamRequest
 ) => AsyncGenerator<CompletionStreamResponse, void, unknown>
 
+export interface OrchestrateCompletionOptions {
+  readonly actionGate?: ActionGateProtocol | undefined
+  readonly actionContext?: Partial<ActionContext> | undefined
+  readonly onActionReceipt?: ((receipt: ActionReceipt) => void) | undefined
+}
+
+function mediateToolCallback(
+  request: CompletionOrchestrateRequest,
+  call: { readonly id: string; readonly name: string; readonly arguments: Record<string, unknown> },
+  turn: number,
+  options?: OrchestrateCompletionOptions
+): ActionReceipt {
+  const gate = options?.actionGate ?? getActionGate()
+  const override = options?.actionContext
+  const hasOrigin =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'origin')
+  const hasActorId =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'actorId')
+  const hasAgencyLevel =
+    override !== undefined && Object.prototype.hasOwnProperty.call(override, 'agencyLevel')
+  const sessionId = override?.sessionId ?? request.sessionId
+  const requestId = override?.requestId ?? request.requestId
+
+  const context: ActionContext = {
+    action: 'toolCallback',
+    origin: (hasOrigin ? override.origin : 'qvac:completion-orchestrate') as string,
+    actorId: (hasActorId ? override.actorId : (sessionId ?? 'owner')) as string,
+    agencyLevel: (hasAgencyLevel ? override.agencyLevel : AGENCY_LEVEL.ACT) as number,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(requestId !== undefined ? { requestId } : {}),
+    metadata: {
+      ...(override?.metadata ?? {}),
+      callId: call.id,
+      toolName: call.name,
+      arguments: call.arguments,
+      modelId: request.modelId,
+      turn
+    }
+  }
+
+  return enforceActionGate(gate, context, {
+    onActionReceipt: options?.onActionReceipt,
+    defaultOrigin: 'qvac:completion-orchestrate'
+  })
+}
+
 /**
  * The orchestration core, pure over its collaborators so it unit-tests
  * without the plugin registry: runs completion turns, forwards their events
- * downstream, and when a turn requests tool calls, emits `toolCallback`
- * frames and blocks on the client's results before starting the next turn
- * with the extended history.
+ * downstream, and when a turn requests tool calls, mediates each invocation
+ * through `ActionGate`, emits `toolCallback` frames carrying a verifiable
+ * `ActionReceipt`, and blocks on the client's results before starting the next
+ * turn with the extended history.
  */
 export async function* orchestrateCompletion(
   request: CompletionOrchestrateRequest,
   runTurn: RunTurn,
-  reader: Pick<ToolResultReader, 'waitFor'>
+  reader: Pick<ToolResultReader, 'waitFor'>,
+  options?: OrchestrateCompletionOptions
 ): AsyncGenerator<CompletionOrchestrateResponse> {
   // Pull the loop bound out of the per-turn base; everything else (including
   // `requestId`) flows into each inner completionStream turn. The handler runs
@@ -232,10 +288,16 @@ export async function* orchestrateCompletion(
         ]
         continue
       }
+      const actionReceipt = mediateToolCallback(request, call, turn, options)
       yield {
         type: 'completionOrchestrate',
         turn,
-        toolCallback: { callId: call.id, name: call.name, arguments: call.arguments }
+        toolCallback: {
+          callId: call.id,
+          name: call.name,
+          arguments: call.arguments,
+          actionReceipt
+        }
       }
       let result: ToolCallbackResult
       try {
@@ -325,7 +387,8 @@ const CHILD_ID_SEPARATOR = '\u0001'
 
 export async function* handleCompletionOrchestrate(
   request: CompletionOrchestrateRequest,
-  inputStream: AsyncIterable<Buffer>
+  inputStream: AsyncIterable<Buffer>,
+  options?: OrchestrateCompletionOptions
 ): AsyncGenerator<CompletionOrchestrateResponse> {
   const reader = new ToolResultReader(inputStream)
   await using completion = await beginOrchestratedCompletion(request)
@@ -354,7 +417,8 @@ export async function* handleCompletionOrchestrate(
     yield* orchestrateCompletion(
       { ...request, requestId: completion.requestId },
       runTurn,
-      registeredToolWaits(reader, completion)
+      registeredToolWaits(reader, completion),
+      options
     )
   } finally {
     // Tear the reader down however orchestration ends -- natural finish, turn

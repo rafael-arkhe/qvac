@@ -1,5 +1,7 @@
 import { z } from 'zod'
-import { epistemicStatusSchema } from '../types/ablation-experiment.js'
+import { epistemicStatusSchema, manifestSha256Schema } from '../types/ablation-experiment.js'
+
+export { manifestSha256Schema }
 
 export const ABLATION_MANIFEST_SCHEMA_VERSION = '1.0.0' as const
 export const DEFAULT_MIN_SEEDS = 20 as const
@@ -7,13 +9,6 @@ export const DEFAULT_MIN_SEEDS = 20 as const
 export const commitSha40Schema = z
   .string()
   .regex(/^[0-9a-f]{40}$/i, 'commit_sha deve ser um hash Git hexadecimal de 40 caracteres')
-
-export const manifestSha256Schema = z
-  .string()
-  .regex(
-    /^[0-9a-f]{64}$/,
-    'manifest_sha256 deve ser um digest SHA-256 hexadecimal de 64 caracteres'
-  )
 
 export const mechanismSuiteSchema = z.enum([
   'action_gate',
@@ -111,3 +106,4 @@ export const ablationManifestSchema = z
   .strict()
 
 export type AblationManifest = z.infer<typeof ablationManifestSchema>
+export type AblationManifestPayload = Omit<AblationManifest, 'manifest_sha256'>

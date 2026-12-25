@@ -1,4 +1,5 @@
 import * as path from 'node:path'
+import { runAblationSuite, runAblationSuiteSync } from '../../core/ablation-harness.js'
 import {
   DEFAULT_MIN_SEEDS,
   mechanismSuiteSchema,
@@ -6,7 +7,6 @@ import {
   type AblationManifest,
   type MechanismSuite
 } from '../../schemas/ablation-manifest.js'
-import { runAblationSuite, runAblationSuiteSync } from '../../core/ablation-harness.js'
 
 export interface AblationRunOptions {
   runId?: string
@@ -17,6 +17,7 @@ export interface AblationRunOptions {
   runner: AblatableRunner
   repoDir?: string
   commitSha?: string
+  manifestOutputPath?: string
 }
 
 export interface AblationCliOptions {
@@ -36,7 +37,8 @@ export function runAblation(options: AblationRunOptions): AblationManifest {
     mechanismSuite: options.mechanismSuite,
     runner: options.runner,
     repoDir: options.repoDir,
-    commitSha: options.commitSha
+    commitSha: options.commitSha,
+    manifestOutputPath: options.manifestOutputPath
   })
 }
 
@@ -57,7 +59,7 @@ export async function ablationRun(options: AblationCliOptions) {
 
     console.log(`Manifesto de ablação gravado em: ${outputPath}`)
     console.log(
-      `Veredito: ${manifest.verdict} (suite=${manifest.mechanism_suite}, τ=${manifest.epistemicStatus}, seeds=${manifest.seedCount}/${manifest.minSeedsRequired}, commit=${manifest.commit_sha.slice(0, 12)}, sha256=${manifest.manifest_sha256.slice(0, 16)}...)`
+      `Veredito: ${manifest.verdict} (suite=${manifest.mechanism_suite}, τ=${manifest.epistemicStatus}, seeds=${manifest.seedCount}/${manifest.minSeedsRequired}, commit_sha=${manifest.commit_sha}, manifest_sha256=${manifest.manifest_sha256})`
     )
 
     if (manifest.verdict === 'FAIL_CLOSED') {

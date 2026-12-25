@@ -13,8 +13,64 @@ const REGISTRY_PROTOCOL_ERROR_CODES = Object.freeze({
   ALLOWED_INTERFACE_REQUIRED: 'ERR_ALLOWED_INTERFACE_REQUIRED',
   ALLOWED_INTERFACE_MISMATCH: 'ERR_ALLOWED_INTERFACE_MISMATCH',
   MODEL_NOT_REGISTERED: 'ERR_MODEL_NOT_REGISTERED',
-  CANONICAL_METADATA_INVALID: 'ERR_CANONICAL_METADATA_INVALID'
+  CANONICAL_METADATA_INVALID: 'ERR_CANONICAL_METADATA_INVALID',
+  UNSAFE_ARTIFACT_FORMAT: 'ERR_UNSAFE_ARTIFACT_FORMAT'
 })
+
+const UNSAFE_ARTIFACT_EXTENSIONS = Object.freeze([
+  '.pkl',
+  '.pickle',
+  '.pt',
+  '.pth',
+  '.ckpt',
+  '.bin'
+])
+
+function findUnsafeArtifactExtension(artifactUri) {
+  if (typeof artifactUri !== 'string') return null
+  const trimmed = artifactUri.trim()
+  if (!trimmed) return null
+
+  let targetPath = trimmed
+  try {
+    const parsed = new URL(trimmed)
+    targetPath = parsed.pathname
+  } catch {
+    targetPath = trimmed.split(/[?#]/)[0]
+  }
+
+  let decodedPath = targetPath
+  try {
+    decodedPath = decodeURIComponent(targetPath)
+  } catch {
+    decodedPath = targetPath
+  }
+
+  const candidates = [targetPath.toLowerCase(), decodedPath.toLowerCase()]
+  for (const candidate of candidates) {
+    for (const ext of UNSAFE_ARTIFACT_EXTENSIONS) {
+      if (candidate.endsWith(ext)) {
+        return ext
+      }
+    }
+  }
+  return null
+}
+
+function hasUnsafeArtifactExtension(artifactUri) {
+  return findUnsafeArtifactExtension(artifactUri) !== null
+}
+
+function assertSafeArtifactUri(artifactUri, fieldName = 'source') {
+  const unsafeExt = findUnsafeArtifactExtension(artifactUri)
+  if (unsafeExt) {
+    throw new RegistryProtocolError(
+      REGISTRY_PROTOCOL_ERROR_CODES.UNSAFE_ARTIFACT_FORMAT,
+      `${fieldName} uses disallowed unsafe serialization format "${unsafeExt}" (fail-closed)`
+    )
+  }
+  return artifactUri
+}
 
 const SHA256_HEX_RE = /^[a-fA-F0-9]{64}$/
 const INTERFACE_ID_RE = /^[a-zA-Z0-9@._:/-]+$/
@@ -65,20 +121,31 @@ const allowedInterfaceIdentifierSchema = z
 
 const modelProvenanceRecordSchema = z
   .object({
-    sourceUri: z.string().min(1, 'provenance.sourceUri is required'),
+    sourceUri: z
+      .string()
+      .trim()
+      .min(1, 'provenance.sourceUri is required')
+      .refine(
+        (value) => !hasUnsafeArtifactExtension(value),
+        (value) => ({
+          message: `provenance.sourceUri uses disallowed unsafe serialization format "${findUnsafeArtifactExtension(value)}"`
+        })
+      ),
     artifactSha256: z
       .string()
+      .trim()
       .regex(SHA256_HEX_RE, 'provenance.artifactSha256 must be a 64-character hex SHA-256 digest'),
-    issuer: z.string().min(1, 'provenance.issuer is required'),
+    issuer: z.string().trim().min(1, 'provenance.issuer is required'),
     attestedAt: z
       .string()
+      .trim()
       .min(1, 'provenance.attestedAt is required')
       .refine((value) => !Number.isNaN(Date.parse(value)), {
         message: 'provenance.attestedAt must be a valid ISO-8601 timestamp'
       }),
-    revision: z.string().min(1).optional(),
-    signature: z.string().min(1).optional(),
-    buildDigest: z.string().min(1).optional()
+    revision: z.string().trim().min(1).optional(),
+    signature: z.string().trim().min(1).optional(),
+    buildDigest: z.string().trim().min(1).optional()
   })
   .strict()
 
@@ -228,6 +295,9 @@ function validateModelProvenance(provenance) {
       REGISTRY_PROTOCOL_ERROR_CODES.PROVENANCE_REQUIRED,
       'Model provenance record is required (fail-closed)'
     )
+  }
+  if (typeof provenance === 'object' && typeof provenance.sourceUri === 'string') {
+    assertSafeArtifactUri(provenance.sourceUri, 'provenance.sourceUri')
   }
   const parsed = modelProvenanceRecordSchema.safeParse(provenance)
   if (!parsed.success) {
@@ -393,6 +463,10 @@ function createRegistryProtocol() {
         )
       }
 
+      if (typeof record.source === 'string') {
+        assertSafeArtifactUri(record.source, 'source')
+      }
+
       const provenance = validateModelProvenance(record.provenance)
       const allowedInterface = validateAllowedInterface(
         record.allowed_interface,
@@ -450,6 +524,12 @@ function createRegistryProtocol() {
 const failClosedAddModelRequestSchema = z
   .object({
     ...baseModelFields,
+    source: baseModelFields.source.refine(
+      (value) => !hasUnsafeArtifactExtension(value),
+      (value) => ({
+        message: `source uses disallowed unsafe serialization format "${findUnsafeArtifactExtension(value)}"`
+      })
+    ),
     provenance: modelProvenanceRecordSchema,
     allowed_interface: allowedInterfaceIdentifierSchema,
     allowedInterfacePolicy: allowedInterfacePolicySchema.optional(),
@@ -462,6 +542,10 @@ module.exports = {
   REGISTRY_PROTOCOL_VERSION,
   ENFORCEMENT_MODE_FAIL_CLOSED,
   REGISTRY_PROTOCOL_ERROR_CODES,
+  UNSAFE_ARTIFACT_EXTENSIONS,
+  findUnsafeArtifactExtension,
+  hasUnsafeArtifactExtension,
+  assertSafeArtifactUri,
   SHA256_HEX_RE,
   INTERFACE_ID_RE,
   RegistryProtocolError,

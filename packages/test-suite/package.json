@@ -39,7 +39,7 @@
     "dev": "tsc --watch",
     "typecheck": "tsc --noEmit",
     "ablation:run": "node dist/cli/index.js ablation:run",
-    "test:unit": "npm run build && node --test test/unit/*.test.js test/integration/*.test.ts",
+    "test:unit": "npm run build && node --test 'test/unit/*.test.js' 'test/unit/*.test.ts' 'test/integration/*.test.ts'",
     "lint": "lunte && eslint src/",
     "lint:fix": "lunte --fix && eslint --fix src/",
     "format": "prettier --check 'src/**/*.{ts,tsx,js,json}' 'templates/**/*.{ts,tsx,js,json}' 'test/**/*.{js,ts}'",

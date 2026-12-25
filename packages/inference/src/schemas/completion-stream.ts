@@ -598,6 +598,33 @@ export const completionOrchestrateRequestSchema = completionClientParamsBaseSche
     }
   })
 
+export const actionReceiptSchema = z
+  .object({
+    version: z.literal('1'),
+    receiptId: z.string().min(1),
+    issuedAt: z.string().min(1),
+    policyId: z.string().min(1),
+    decision: z.enum(['allow', 'deny']),
+    reason: z.enum([
+      'ALLOWED',
+      'AGENCY_THRESHOLD_EXCEEDED',
+      'INVALID_CONTEXT',
+      'INVALID_POLICY',
+      'UNKNOWN_ACTION',
+      'GATE_ERROR'
+    ]),
+    action: z.string().min(1),
+    origin: z.string().min(1),
+    actorId: z.string().min(1),
+    sessionId: z.string().optional(),
+    requestId: z.string().optional(),
+    agencyLevel: z.number().nonnegative(),
+    maxAgencyLevel: z.number().nonnegative(),
+    contextDigest: z.string().regex(/^[0-9a-f]{64}$/),
+    receiptHash: z.string().regex(/^[0-9a-f]{64}$/)
+  })
+  .strict()
+
 /**
  * Downstream frame of the orchestrated completion duplex stream. Exactly one
  * payload field is set per frame:
@@ -607,7 +634,8 @@ export const completionOrchestrateRequestSchema = completionClientParamsBaseSche
  * - `toolCallback` — the worker is asking the CLIENT to run a tool. The
  *   client executes its registered handler and writes a JSON line
  *   (`toolCallbackResultSchema`) up the request stream. The worker blocks
- *   this run (not the socket) until the matching `callId` arrives.
+ *   this run (not the socket) until the matching `callId` arrives. Every
+ *   callback carries a verifiable `actionReceipt` issued by `ActionGate`.
  * - `done` — terminal frame; the loop ended (final answer produced, error,
  *   cancellation, or the `maxToolTurns` cap).
  */
@@ -620,8 +648,12 @@ export const completionOrchestrateResponseSchema = z
       .object({
         callId: z.string().describe('Correlates the upstream result line to this request.'),
         name: z.string(),
-        arguments: z.record(z.string(), z.unknown())
+        arguments: z.record(z.string(), z.unknown()),
+        actionReceipt: actionReceiptSchema.describe(
+          'Verifiable ActionGate receipt authorizing this tool callback.'
+        )
       })
+      .strict()
       .optional(),
     done: z.boolean().optional(),
     stopReason: z
