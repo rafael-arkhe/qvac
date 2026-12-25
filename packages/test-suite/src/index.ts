@@ -24,6 +24,8 @@ export type {
 
 // Schema exports (for validation)
 export {
+  commitShaSchema,
+  manifestSha256Schema,
   epistemicStatusSchema,
   ablationConditionKindSchema,
   ablationExperimentConfigSchema,
@@ -49,7 +51,8 @@ export type {
   AblationRegimeResult,
   AblationComparison,
   AblationVerdict,
-  AblationManifest
+  AblationManifest,
+  AblationManifestPayload
 } from './schemas/ablation-manifest.js'
 export { runAblation, defaultAblatableRunner } from './cli/commands/ablation-run.js'
 export type { AblationRunOptions, AblationCliOptions } from './cli/commands/ablation-run.js'
