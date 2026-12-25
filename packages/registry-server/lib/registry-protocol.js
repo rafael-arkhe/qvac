@@ -13,8 +13,18 @@ const REGISTRY_PROTOCOL_ERROR_CODES = Object.freeze({
   ALLOWED_INTERFACE_REQUIRED: 'ERR_ALLOWED_INTERFACE_REQUIRED',
   ALLOWED_INTERFACE_MISMATCH: 'ERR_ALLOWED_INTERFACE_MISMATCH',
   MODEL_NOT_REGISTERED: 'ERR_MODEL_NOT_REGISTERED',
-  CANONICAL_METADATA_INVALID: 'ERR_CANONICAL_METADATA_INVALID'
+  CANONICAL_METADATA_INVALID: 'ERR_CANONICAL_METADATA_INVALID',
+  UNSAFE_ARTIFACT_FORMAT: 'ERR_UNSAFE_ARTIFACT_FORMAT'
 })
+
+const UNSAFE_ARTIFACT_EXTENSIONS = Object.freeze([
+  '.pkl',
+  '.pickle',
+  '.pt',
+  '.pth',
+  '.ckpt',
+  '.bin'
+])
 
 const SHA256_HEX_RE = /^[a-fA-F0-9]{64}$/
 const INTERFACE_ID_RE = /^[a-zA-Z0-9@._:/-]+$/
@@ -65,20 +75,22 @@ const allowedInterfaceIdentifierSchema = z
 
 const modelProvenanceRecordSchema = z
   .object({
-    sourceUri: z.string().min(1, 'provenance.sourceUri is required'),
+    sourceUri: z.string().trim().min(1, 'provenance.sourceUri is required'),
     artifactSha256: z
       .string()
+      .trim()
       .regex(SHA256_HEX_RE, 'provenance.artifactSha256 must be a 64-character hex SHA-256 digest'),
-    issuer: z.string().min(1, 'provenance.issuer is required'),
+    issuer: z.string().trim().min(1, 'provenance.issuer is required'),
     attestedAt: z
       .string()
+      .trim()
       .min(1, 'provenance.attestedAt is required')
       .refine((value) => !Number.isNaN(Date.parse(value)), {
         message: 'provenance.attestedAt must be a valid ISO-8601 timestamp'
       }),
-    revision: z.string().min(1).optional(),
-    signature: z.string().min(1).optional(),
-    buildDigest: z.string().min(1).optional()
+    revision: z.string().trim().min(1).optional(),
+    signature: z.string().trim().min(1).optional(),
+    buildDigest: z.string().trim().min(1).optional()
   })
   .strict()
 
@@ -462,6 +474,7 @@ module.exports = {
   REGISTRY_PROTOCOL_VERSION,
   ENFORCEMENT_MODE_FAIL_CLOSED,
   REGISTRY_PROTOCOL_ERROR_CODES,
+  UNSAFE_ARTIFACT_EXTENSIONS,
   SHA256_HEX_RE,
   INTERFACE_ID_RE,
   RegistryProtocolError,
