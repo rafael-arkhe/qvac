@@ -2,11 +2,29 @@ import { getModel } from '@/runtime/model-registry'
 import fs from 'bare-fs'
 import path from 'bare-path'
 import Buffer from 'bare-buffer'
-import { type OCRParams, type OCRTextBlock, type OCRStats } from '@/schemas/index'
+import { type OCROptions, type OCRParams, type OCRTextBlock, type OCRStats } from '@/schemas/index'
 import { buildStreamResult, hasDefinedValues } from '@/profiling/model-execution'
 import { getCacheDir } from '@/utils/index'
 import { ImageFileNotFoundError, InvalidImageInputError } from '@/errors/index'
 import { nowMs } from '@/profiling/index'
+
+export interface OCRRunPathInput {
+  path: string
+  buffer?: undefined
+  options?: OCROptions
+}
+
+export interface OCRRunBufferInput {
+  buffer: Buffer
+  path?: undefined
+  options?: OCROptions
+}
+
+export type OCRRunInput = OCRRunPathInput | OCRRunBufferInput
+
+export interface OCRModelCapabilities {
+  supportsBufferInput?: boolean
+}
 
 interface OCRResponse {
   onUpdate: (callback: (data: unknown) => unknown[]) => {

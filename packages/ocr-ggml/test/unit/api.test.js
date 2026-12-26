@@ -411,3 +411,138 @@ test('OcrGgml.load rejects invalid or conflicting shared selectors before loadin
     t.is(created, false, 'native model creation was not attempted')
   }
 })
+
+test('OcrGgml advertises buffer input support', (t) => {
+  const ocr = new OcrGgml({
+    params: {
+      pathDetector: 'unused',
+      pathRecognizer: 'unused',
+      langList: ['en']
+    }
+  })
+  t.is(OcrGgml.supportsBufferInput, true, 'static supportsBufferInput is true')
+  t.is(ocr.supportsBufferInput, true, 'instance supportsBufferInput is true')
+})
+
+test('OcrGgml.run accepts in-memory PNG and JPEG buffers without reading from disk', async (t) => {
+  const pngBuffer = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  const jpegBuffer = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+
+  for (const [label, buf] of [
+    ['PNG', pngBuffer],
+    ['JPEG', jpegBuffer]
+  ]) {
+    const jobs = []
+    const ocr = new OcrGgml({
+      params: {
+        pathDetector: 'unused',
+        pathRecognizer: 'unused',
+        langList: ['en']
+      },
+      opts: { stats: true }
+    })
+
+    ocr._readImage = () => {
+      throw new Error('_readImage must not be called when buffer is provided')
+    }
+    ocr.addon = {
+      runJob: async (job) => {
+        jobs.push(job)
+        ocr._addonOutputCallback(ocr.addon, 'Output', [
+          [
+            [
+              [0, 0],
+              [10, 0],
+              [10, 10],
+              [0, 10]
+            ],
+            label,
+            0.95
+          ]
+        ])
+        ocr._addonOutputCallback(ocr.addon, 'JobEnded', { totalTime: 0.1 })
+        return true
+      },
+      cancel: async () => {}
+    }
+
+    const response = await ocr.run({ buffer: buf, options: { paragraph: true } })
+    const result = await response.await()
+
+    t.is(jobs.length, 1, `${label}: runJob called once`)
+    t.is(jobs[0].type, 'image', `${label}: job type is image`)
+    t.is(jobs[0].input.isEncoded, true, `${label}: encoded buffer forwarded directly`)
+    t.ok(Buffer.isBuffer(jobs[0].input.data), `${label}: input.data is a Buffer`)
+    t.alike(jobs[0].input.data, buf, `${label}: exact bytes forwarded`)
+    t.alike(jobs[0].options, { paragraph: true }, `${label}: options forwarded`)
+    t.is(result[0][0][1], label, `${label}: output returned`)
+  }
+})
+
+test('OcrGgml.run decodes in-memory BMP buffers to raw pixels', async (t) => {
+  // Minimal valid 1x1 24-bit BMP (14-byte file header + 40-byte DIB header + 4-byte padded row)
+  const bmp = Buffer.alloc(14 + 40 + 4)
+  bmp.write('BM', 0)
+  bmp.writeUInt32LE(bmp.length, 2)
+  bmp.writeUInt32LE(54, 10) // pixelDataOffset
+  bmp.writeUInt32LE(40, 14) // infoHeaderSize
+  bmp.writeInt32LE(1, 18) // width
+  bmp.writeInt32LE(1, 22) // height
+  bmp.writeUInt16LE(1, 26) // planes
+  bmp.writeUInt16LE(24, 28) // bitsPerPixel
+  bmp[54] = 0x11
+  bmp[55] = 0x22
+  bmp[56] = 0x33
+
+  const jobs = []
+  const ocr = new OcrGgml({
+    params: {
+      pathDetector: 'unused',
+      pathRecognizer: 'unused',
+      langList: ['en']
+    }
+  })
+  ocr._readImage = () => {
+    throw new Error('_readImage must not be called for BMP buffer')
+  }
+  ocr.addon = {
+    runJob: async (job) => {
+      jobs.push(job)
+      ocr._addonOutputCallback(ocr.addon, 'JobEnded', null)
+      return true
+    },
+    cancel: async () => {}
+  }
+
+  const response = await ocr.run({ buffer: bmp })
+  await response.await()
+
+  t.is(jobs.length, 1, 'runJob called once')
+  t.is(jobs[0].input.width, 1)
+  t.is(jobs[0].input.height, 1)
+  t.is(jobs[0].input.bitsPerPixel, 24)
+  t.alike(jobs[0].input.data, Buffer.from([0x11, 0x22, 0x33]))
+})
+
+test('OcrGgml.run rejects invalid or unsupported in-memory buffers', async (t) => {
+  const ocr = new OcrGgml({
+    params: {
+      pathDetector: 'unused',
+      pathRecognizer: 'unused',
+      langList: ['en']
+    }
+  })
+  ocr.addon = {
+    runJob: async () => true,
+    cancel: async () => {}
+  }
+
+  const shortErr = await captureRejection(() => ocr.run({ buffer: Buffer.from([0x89, 0x50]) }))
+  t.ok(shortErr instanceof QvacErrorAddonOcrGgml, 'short buffer throws QvacErrorAddonOcrGgml')
+  t.is(shortErr && shortErr.code, ERR_CODES.INVALID_IMAGE_OR_INSUFFICIENT_DATA)
+
+  const gifBuffer = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
+  const gifErr = await captureRejection(() => ocr.run({ buffer: gifBuffer }))
+  t.ok(gifErr instanceof QvacErrorAddonOcrGgml, 'GIF buffer throws QvacErrorAddonOcrGgml')
+  t.is(gifErr && gifErr.code, ERR_CODES.UNSUPPORTED_IMAGE_FORMAT)
+})

@@ -228,6 +228,12 @@ class OcrGgml {
         }
         const response = this._job.start();
         try {
+            if (typeof input.path !== "string") {
+                throw new error_1.QvacErrorAddonOcrGgml({
+                    code: error_1.ERR_CODES.MISSING_REQUIRED_PARAMETER,
+                    adds: "path",
+                });
+            }
             const imageInput = this._readImage(input.path);
             await this.addon.runJob({
                 type: "image",

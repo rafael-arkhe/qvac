@@ -150,11 +150,21 @@ export interface OcrGgmlArgs {
   logger?: QvacLogger.LoggerInterface | null;
 }
 
-export interface OcrGgmlRunInput {
-  /** Path to a JPEG, PNG, or BMP file. */
-  path: string;
-  options?: OcrGgmlRunOptions;
-}
+export type OcrGgmlRunInput =
+  | {
+      /** Path to a JPEG, PNG, or BMP file. */
+      path: string;
+      buffer?: undefined;
+      options?: OcrGgmlRunOptions;
+    }
+  | {
+      /** Encoded JPEG/PNG or BMP image bytes in memory. */
+      buffer: Buffer;
+      path?: undefined;
+      options?: OcrGgmlRunOptions;
+    };
+
+export type OCRRunInput = OcrGgmlRunInput;
 
 /**
  * One detected text region. Shape matches `@qvac/ocr-onnx` so downstream
@@ -439,6 +449,12 @@ export class OcrGgml {
 
     const response = this._job.start() as QvacResponse<InferredText[]>;
     try {
+      if (typeof input.path !== "string") {
+        throw new QvacErrorAddonOcrGgml({
+          code: ERR_CODES.MISSING_REQUIRED_PARAMETER,
+          adds: "path",
+        });
+      }
       const imageInput = this._readImage(input.path);
       await this.addon.runJob({
         type: "image",

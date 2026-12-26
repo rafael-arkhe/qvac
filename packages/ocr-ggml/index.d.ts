@@ -113,11 +113,18 @@ export interface OcrGgmlArgs {
     };
     logger?: QvacLogger.LoggerInterface | null;
 }
-export interface OcrGgmlRunInput {
+export type OcrGgmlRunInput = {
     /** Path to a JPEG, PNG, or BMP file. */
     path: string;
+    buffer?: undefined;
     options?: OcrGgmlRunOptions;
-}
+} | {
+    /** Encoded JPEG/PNG or BMP image bytes in memory. */
+    buffer: Buffer;
+    path?: undefined;
+    options?: OcrGgmlRunOptions;
+};
+export type OCRRunInput = OcrGgmlRunInput;
 /**
  * One detected text region. Shape matches `@qvac/ocr-onnx` so downstream
  * consumers can swap backends without changing data handling code.
