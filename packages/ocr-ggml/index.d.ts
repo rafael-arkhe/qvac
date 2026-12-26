@@ -113,11 +113,18 @@ export interface OcrGgmlArgs {
     };
     logger?: QvacLogger.LoggerInterface | null;
 }
-export interface OcrGgmlRunInput {
+export type OcrGgmlRunInput = {
     /** Path to a JPEG, PNG, or BMP file. */
     path: string;
+    buffer?: undefined;
     options?: OcrGgmlRunOptions;
-}
+} | {
+    /** Encoded JPEG/PNG or BMP image bytes in memory. */
+    buffer: Buffer;
+    path?: undefined;
+    options?: OcrGgmlRunOptions;
+};
+export type OCRRunInput = OcrGgmlRunInput;
 /**
  * One detected text region. Shape matches `@qvac/ocr-onnx` so downstream
  * consumers can swap backends without changing data handling code.
@@ -165,6 +172,7 @@ export interface RuntimeStats {
  * inference engines by swapping the import.
  */
 export declare class OcrGgml {
+    readonly supportsBufferInput = true;
     opts: {
         stats?: boolean;
     };
@@ -197,10 +205,13 @@ export declare class OcrGgml {
      * by OpenCV in C++); BMP is decoded in JS to raw RGB.
      */
     private _readImage;
+    private _prepareImageBuffer;
     private _decodeBmp;
     private _addonOutputCallback;
     /** Inference Manager diagnostics hook (parity with ocr-onnx). */
     _getDiagnosticsJSON(): string;
+    /** Advertises direct in-memory Buffer support on `run({ buffer })`. */
+    static readonly supportsBufferInput = true;
     /** Inference Manager hooks (parity with ocr-onnx) */
     static inferenceManagerConfig: {
         noAdditionalDownload: boolean;

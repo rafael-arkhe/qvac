@@ -2,11 +2,39 @@ import { getModel } from '@/runtime/model-registry'
 import { promises as fsPromises } from 'bare-fs'
 import path from 'bare-path'
 import Buffer from 'bare-buffer'
-import { type OCRParams, type OCRTextBlock, type OCRStats } from '@/schemas/index'
+import { type OCROptions, type OCRParams, type OCRTextBlock, type OCRStats } from '@/schemas/index'
 import { buildStreamResult, hasDefinedValues } from '@/profiling/model-execution'
 import { getCacheDir } from '@/utils/index'
 import { ImageFileNotFoundError, InvalidImageInputError } from '@/errors/index'
 import { nowMs } from '@/profiling/index'
+
+export interface OCRRunPathInput {
+  path: string
+  buffer?: undefined
+  options?: OCROptions
+}
+
+export interface OCRRunBufferInput {
+  buffer: Buffer
+  path?: undefined
+  options?: OCROptions
+}
+
+export type OCRRunInput = OCRRunPathInput | OCRRunBufferInput
+
+export interface OCRModelCapabilities {
+  supportsBufferInput?: boolean
+}
+
+function supportsBufferInput(model: unknown): boolean {
+  if (!model || typeof model !== 'object') return false
+  const candidate = model as OCRModelCapabilities & {
+    constructor?: OCRModelCapabilities
+  }
+  return (
+    candidate.supportsBufferInput === true || candidate.constructor?.supportsBufferInput === true
+  )
+}
 
 interface OCRResponse {
   onUpdate: (callback: (data: unknown) => unknown[]) => {
@@ -86,25 +114,40 @@ export async function* ocr(
 > {
   const model = getModel(params.modelId)
 
-  let imagePath: string
+  let runInput: OCRRunInput
   let cleanupPath: string | null = null
 
   switch (params.image.type) {
     case 'base64': {
-      const tempDir = getCacheDir('tmp')
-      const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`
-      const tempPath = path.join(tempDir, `ocr-${suffix}.png`)
-      await fsPromises.writeFile(tempPath, Buffer.from(params.image.value, 'base64'))
-      imagePath = tempPath
-      cleanupPath = tempPath
+      const imageBuffer = Buffer.from(params.image.value, 'base64')
+      if (supportsBufferInput(model)) {
+        runInput = {
+          buffer: imageBuffer,
+          ...(params.options && { options: params.options })
+        }
+      } else {
+        const tempDir = getCacheDir('tmp')
+        const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`
+        const tempPath = path.join(tempDir, `ocr-${suffix}.png`)
+        await fsPromises.writeFile(tempPath, imageBuffer)
+        cleanupPath = tempPath
+        runInput = {
+          path: tempPath,
+          ...(params.options && { options: params.options })
+        }
+      }
       break
     }
     case 'filePath': {
-      imagePath = params.image.value
+      const imagePath = params.image.value
       try {
         await fsPromises.access(imagePath)
       } catch (error: unknown) {
         throw new ImageFileNotFoundError(imagePath, error)
+      }
+      runInput = {
+        path: imagePath,
+        ...(params.options && { options: params.options })
       }
       break
     }
@@ -114,10 +157,7 @@ export async function* ocr(
 
   try {
     const modelStart = nowMs()
-    const response = (await model.run({
-      path: imagePath,
-      ...(params.options && { options: params.options })
-    })) as unknown as OCRResponse
+    const response = (await model.run(runInput)) as unknown as OCRResponse
 
     const rawData: unknown[] = []
     await response
