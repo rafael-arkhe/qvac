@@ -24,6 +24,7 @@ import {
 } from '../search.js'
 import { selectDiverse } from '../diversify.js'
 import { QvacErrorRAG, ERR_CODES } from '../errors.js'
+import { READ_CONCURRENCY } from '../limits.js'
 import { isRetiredDocument } from '../memory.js'
 import { PADDING_ID, TURBOVEC_MAX_COMPONENT, type NativeSearchResult } from './native.js'
 import { normalizeRows, type OpenIndex } from './registry.js'
@@ -44,8 +45,6 @@ const MAX_POOL = 4096
 // than the scan's range reads. Once the next window would reach 1/SCAN_SHARE of
 // the rows in scope, or can't grow past MAX_POOL, the exact scan answers instead.
 const SCAN_SHARE = 8
-// Bounded concurrency for HyperDB point reads in candidate rescoring and allowlist loading.
-const READ_CONCURRENCY = 16
 
 // Index search with the same contract as `scanSearch`. The index proposes
 // candidates; every hit is then read back through `nativeIds` from the same
@@ -74,7 +73,6 @@ export async function indexSearch(
   const { namespace } = scope
   const includeRetired = options.includeRetired === true
   const documentCache = new Map<string, DocumentRecord | null>()
-  const pendingDocuments = new Map<string, Promise<DocumentRecord | null>>()
   let allowed: Set<string> | null = null
   let allowlist: BigUint64Array | null = null
   let documents: DocumentRecord[] = []
@@ -96,27 +94,10 @@ export async function indexSearch(
 
   async function getDocument(documentId: string): Promise<DocumentRecord | null> {
     if (documentCache.has(documentId)) return documentCache.get(documentId) ?? null
-    const inflight = pendingDocuments.get(documentId)
-    if (inflight) return await inflight
-    const pending = reader
-      .get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      .then((doc) => {
-        documentCache.set(documentId, doc)
-        return doc
-      })
-      .finally(() => {
-        pendingDocuments.delete(documentId)
-      })
-    pendingDocuments.set(documentId, pending)
-    return await pending
+    const doc = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+    documentCache.set(documentId, doc)
+    return doc
   }
-
-  async function isRetired(documentId: string): Promise<boolean> {
-    if (!checkRetired) return false
-    const doc = await getDocument(documentId)
-    return doc ? isRetiredDocument(doc) : false
-  }
-
   // The top `want` candidates, rescored exactly and sorted.
   async function candidates(
     want: number
@@ -142,39 +123,69 @@ export async function indexSearch(
     let margin = 0
     let marginBelow = 0
     let skippedRetired = false
-    let slotCount = 0
-    while (slotCount < result.k && result.ids[slotCount] !== PADDING_ID) slotCount++
-    for (let start = 0; start < slotCount; start += READ_CONCURRENCY) {
+    let count = 0
+    while (count < result.k && result.ids[count] !== PADDING_ID) count++
+
+    for (let start = 0; start < count; start += READ_CONCURRENCY) {
       throwIfAborted(options.signal)
-      const end = Math.min(slotCount, start + READ_CONCURRENCY)
-      const slots: Array<Promise<ChunkRecord | 'retired' | null>> = []
-      for (let slot = start; slot < end; slot++) {
-        const id = result.ids[slot]
-        slots.push(
-          readChunk(reader, namespace, id).then(async (chunk) => {
-            if (!chunk || (allowed && !allowed.has(chunk.documentId))) return null
-            if (await isRetired(chunk.documentId)) return 'retired' as const
-            return chunk
+      const end = Math.min(count, start + READ_CONCURRENCY)
+      const nativeRows = await Promise.all(
+        Array.from({ length: end - start }, (_, offset) =>
+          reader.get<NativeIdRecord>(NATIVE_IDS, {
+            namespace,
+            nativeId: encodeNativeId(result.ids[start + offset])
           })
         )
-      }
-      const resolved = await Promise.all(slots)
-      for (let i = 0; i < resolved.length; i++) {
-        const entry = resolved[i]
-        if (entry === null) continue
-        if (entry === 'retired') {
-          skippedRetired = true
-          continue
+      )
+      const chunks = await Promise.all(
+        nativeRows.map((row) => {
+          if (!row || (allowed && !allowed.has(row.documentId))) return Promise.resolve(null)
+          return reader.get<ChunkRecord>(CHUNKS, {
+            namespace,
+            documentId: row.documentId,
+            generation: row.generation,
+            ordinal: row.ordinal
+          })
+        })
+      )
+      if (checkRetired) {
+        const missingDocs = new Set<string>()
+        for (const chunk of chunks) {
+          if (!chunk || (allowed && !allowed.has(chunk.documentId))) continue
+          if (!documentCache.has(chunk.documentId)) missingDocs.add(chunk.documentId)
         }
-        checkStoredVector(entry, dims, encoding)
-        decodeVectorInto(entry.vector, stored, 0, dims, encoding)
+        if (missingDocs.size > 0) {
+          const docIds = Array.from(missingDocs)
+          const docs = await Promise.all(
+            docIds.map((documentId) =>
+              reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+            )
+          )
+          for (let i = 0; i < docIds.length; i++) {
+            documentCache.set(docIds[i], docs[i])
+          }
+        }
+      }
+      for (let offset = 0; offset < chunks.length; offset++) {
+        const chunk = chunks[offset]
+        if (!chunk || (allowed && !allowed.has(chunk.documentId))) continue
+        if (checkRetired) {
+          const doc = documentCache.get(chunk.documentId)
+          if (doc && isRetiredDocument(doc)) {
+            skippedRetired = true
+            continue
+          }
+        }
+        checkStoredVector(chunk, dims, encoding)
+        decodeVectorInto(chunk.vector, stored, 0, dims, encoding)
         let score = dot(query.vector, stored, 0)
         if (cosine) {
           const denominator = queryNorm * norm(stored, 0, dims)
           score = denominator === 0 ? 0 : score / denominator
         }
-        hits.push(toHit(entry, score))
-        if (start + i >= want) {
+        hits.push(toHit(chunk, score))
+        const slot = start + offset
+        if (slot >= want) {
           margin++
           if (minScore !== undefined && score < minScore) marginBelow++
         }
@@ -359,59 +370,45 @@ async function untilAborted<T>(pending: Promise<T>, signal: AbortSignal | undefi
   }
 }
 
-async function readChunk(
-  reader: HyperDBReader,
-  namespace: string,
-  id: bigint
-): Promise<ChunkRecord | null> {
-  const row = await reader.get<NativeIdRecord>(NATIVE_IDS, {
-    namespace,
-    nativeId: encodeNativeId(id)
-  })
-  if (!row) return null
-  return await reader.get<ChunkRecord>(CHUNKS, {
-    namespace,
-    documentId: row.documentId,
-    generation: row.generation,
-    ordinal: row.ordinal
-  })
-}
-
 // A generation's native IDs are allocated in one run, so two reads usually
 // give the whole range. Anything else falls back to reading every chunk.
 async function nativeIdsOf(
   reader: HyperDBReader,
   documents: DocumentRecord[]
 ): Promise<BigUint64Array> {
-  const ids: bigint[] = []
   const nonEmpty = documents.filter((document) => document.chunkCount > 0)
-  for (let start = 0; start < nonEmpty.length; start += READ_CONCURRENCY) {
-    const batch = nonEmpty.slice(start, start + READ_CONCURRENCY)
-    const batchIds = await Promise.all(
+  const ids: bigint[] = []
+  const batchSize = Math.max(1, Math.floor(READ_CONCURRENCY / 2))
+  for (let start = 0; start < nonEmpty.length; start += batchSize) {
+    const batch = nonEmpty.slice(start, start + batchSize)
+    const bounds = await Promise.all(
       batch.map(async (document) => {
         const { namespace, documentId, generation, chunkCount } = document
         const key = { namespace, documentId, generation }
-        const [first, last] = await Promise.all([
+        if (chunkCount === 1) {
+          const only = await reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: 0 })
+          return [only, only] as const
+        }
+        return await Promise.all([
           reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: 0 }),
           reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: chunkCount - 1 })
         ])
-        if (first && last) {
-          const firstId = decodeNativeId(first.nativeId)
-          if (decodeNativeId(last.nativeId) - firstId === BigInt(chunkCount - 1)) {
-            const run: bigint[] = []
-            for (let i = 0; i < chunkCount; i++) run.push(firstId + BigInt(i))
-            return run
-          }
-        }
-        const fallback: bigint[] = []
-        for await (const chunk of reader.find<ChunkRecord>(CHUNKS, { gte: key, lte: key })) {
-          fallback.push(decodeNativeId(chunk.nativeId))
-        }
-        return fallback
       })
     )
-    for (const docIds of batchIds) {
-      for (const id of docIds) ids.push(id)
+    for (let i = 0; i < batch.length; i++) {
+      const { namespace, documentId, generation, chunkCount } = batch[i]
+      const [first, last] = bounds[i]
+      if (first && last) {
+        const firstId = decodeNativeId(first.nativeId)
+        if (decodeNativeId(last.nativeId) - firstId === BigInt(chunkCount - 1)) {
+          for (let j = 0; j < chunkCount; j++) ids.push(firstId + BigInt(j))
+          continue
+        }
+      }
+      const key = { namespace, documentId, generation }
+      for await (const chunk of reader.find<ChunkRecord>(CHUNKS, { gte: key, lte: key })) {
+        ids.push(decodeNativeId(chunk.nativeId))
+      }
     }
   }
   return BigUint64Array.from(ids)
