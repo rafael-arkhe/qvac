@@ -206,18 +206,30 @@ export function checkStoredVector(
 export async function attachDocumentDetails(
   reader: HyperDBReader,
   namespace: string,
-  hits: SearchHit[]
+  hits: SearchHit[],
+  cachedDocuments?: ReadonlyMap<string, DocumentRecord | null>
 ): Promise<void> {
   const documentIds = Array.from(new Set(hits.map((hit) => hit.documentId)))
-  const documents = await Promise.all(
-    documentIds.map((documentId) =>
-      reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-    )
-  )
   const byId = new Map<string, DocumentRecord>()
-  documents.forEach((document, i) => {
-    if (document) byId.set(documentIds[i], document)
-  })
+  const missingIds: string[] = []
+  for (const documentId of documentIds) {
+    if (cachedDocuments?.has(documentId)) {
+      const cached = cachedDocuments.get(documentId)
+      if (cached) byId.set(documentId, cached)
+    } else {
+      missingIds.push(documentId)
+    }
+  }
+  if (missingIds.length > 0) {
+    const documents = await Promise.all(
+      missingIds.map((documentId) =>
+        reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+      )
+    )
+    documents.forEach((document, i) => {
+      if (document) byId.set(missingIds[i], document)
+    })
+  }
   for (const hit of hits) {
     const document = byId.get(hit.documentId)
     if (!document) continue
