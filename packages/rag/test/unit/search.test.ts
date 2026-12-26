@@ -2,7 +2,10 @@ import test from 'brittle'
 import { AbortController } from 'bare-abort-controller'
 
 import { ERR_CODES } from '../../src/index.js'
-import { SCAN_BATCH_SIZE } from '../../src/search.js'
+import { DOCUMENTS, type DocumentRecord } from '../../src/db/records.js'
+import type { HyperDBReader } from '../../src/db/db-types.js'
+import { attachDocumentDetails, SCAN_BATCH_SIZE } from '../../src/search.js'
+import type { SearchHit } from '../../src/types.js'
 import { SPACE, doc, openRag, rejectsWithCode, useScan } from './helpers.js'
 
 test('search ranks by exact dot product and honours k', async (t) => {
@@ -348,4 +351,70 @@ test('a storage error during search surfaces as DB_OPERATION_FAILED', async (t) 
     ERR_CODES.DB_OPERATION_FAILED,
     'a read on a closed store'
   )
+})
+
+test('attachDocumentDetails reuses cached snapshot DocumentRecords and only fetches misses', async (t) => {
+  const reads: string[] = []
+  const fetchedRecord: DocumentRecord = {
+    namespace: 'ns',
+    documentId: 'uncached',
+    generation: 1,
+    contentHash: 'hash-uncached',
+    chunkCount: 4,
+    metadata: { title: 'Fetched' },
+    updatedAt: new Date(0)
+  }
+  const reader: HyperDBReader = {
+    get: ((collection: string, query: object) => {
+      if (collection === DOCUMENTS) {
+        const { documentId } = query as { documentId: string }
+        reads.push(documentId)
+        return Promise.resolve(documentId === 'uncached' ? fetchedRecord : null)
+      }
+      return Promise.resolve(null)
+    }) as HyperDBReader['get'],
+    find() {
+      throw new Error('unexpected find')
+    },
+    close: () => Promise.resolve()
+  }
+
+  const cachedDocuments = new Map<string, DocumentRecord | null>([
+    [
+      'cached',
+      {
+        namespace: 'ns',
+        documentId: 'cached',
+        generation: 1,
+        contentHash: 'hash-cached',
+        chunkCount: 7,
+        metadata: { title: 'Cached' },
+        updatedAt: new Date(0)
+      }
+    ],
+    ['missing', null]
+  ])
+
+  const makeHit = (documentId: string): SearchHit => ({
+    namespace: 'ns',
+    documentId,
+    chunkId: `${documentId}:0`,
+    ordinal: 0,
+    generation: 1,
+    chunkCount: 0,
+    content: documentId,
+    citation: {},
+    score: 1
+  })
+  const hits = [makeHit('cached'), makeHit('missing'), makeHit('uncached')]
+
+  await attachDocumentDetails(reader, 'ns', hits, cachedDocuments)
+
+  t.alike(reads, ['uncached'], 'only uncached documents are read from DOCUMENTS')
+  t.is(hits[0].chunkCount, 7, 'cached document chunkCount applied')
+  t.alike(hits[0].documentMetadata, { title: 'Cached' }, 'cached document metadata applied')
+  t.alike(hits[0].citation, { title: 'Cached' }, 'cached document citation applied')
+  t.is(hits[1].chunkCount, 0, 'cached null document stays untouched without re-reading')
+  t.is(hits[2].chunkCount, 4, 'uncached document chunkCount fetched and applied')
+  t.alike(hits[2].documentMetadata, { title: 'Fetched' }, 'uncached document metadata applied')
 })

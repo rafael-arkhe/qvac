@@ -1,8 +1,11 @@
 import test from 'brittle'
 
 import { ERR_CODES, createRag } from '../../src/index.js'
+import { READ_CONCURRENCY } from '../../src/limits.js'
+import { listDocumentPage } from '../../src/documents.js'
 import { DOCUMENTS, type DocumentRecord } from '../../src/db/records.js'
-import { doc, mutate, openRag, rejectsWithCode } from './helpers.js'
+import type { HyperDBReader } from '../../src/db/db-types.js'
+import { delay, doc, inspect, mutate, openRag, rejectsWithCode } from './helpers.js'
 import type { DocumentPage, EmbeddedDocumentInput } from '../../src/types.js'
 
 function chunked(id: string, spaceId: string, count: number): EmbeddedDocumentInput {
@@ -289,4 +292,86 @@ test('a scoped handle reads and lists only its granted documents', async (t) => 
     'a namespace-wide handle lists the namespace, nothing from another'
   )
   t.is((await wide.readDocument({ documentId: 'secret' })).chunks.length, 1)
+})
+
+test('listDocumentPage batches scoped documentIds lookups and preserves UTF-8 codepoint ordering', async (t) => {
+  const { rag, store, spaceId } = await openRag(t)
+  // Includes BMP > 0xD800 (\uE000, \uFF01), supplementary surrogate pairs (😀, 🚀),
+  // NFC accented characters (café), and enough IDs to exceed READ_CONCURRENCY.
+  const unicodeIds = [
+    '🚀-rocket',
+    '😀-smile',
+    '😀a-smile-a',
+    '\uE000-pua',
+    '\uFF01-fullwidth',
+    'caf\u00e9',
+    ...Array.from({ length: 20 }, (_, i) => `doc-${String(i).padStart(2, '0')}`)
+  ]
+  await rag.ingest({
+    namespace: 'ns',
+    documents: unicodeIds.map((id) => chunked(id, spaceId, 1))
+  })
+  await rag.close()
+
+  await inspect(store, async (rawReader) => {
+    let inFlight = 0
+    let maxInFlight = 0
+    const reader: HyperDBReader = {
+      get: (async (collection: string, query: object) => {
+        inFlight++
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        try {
+          await delay(5)
+          return await rawReader.get(collection, query)
+        } finally {
+          inFlight--
+        }
+      }) as HyperDBReader['get'],
+      find: (collection, query, options) => rawReader.find(collection, query, options),
+      close: () => rawReader.close()
+    }
+
+    const unscoped = await listDocumentPage(rawReader, 'ns', { limit: 100 })
+    const scoped = await listDocumentPage(reader, 'ns', { limit: 100 }, [
+      ...unicodeIds,
+      'missing-doc',
+      '😀-smile'
+    ])
+
+    t.ok(
+      maxInFlight >= 2 && maxInFlight <= READ_CONCURRENCY,
+      `bounded concurrency (${maxInFlight} in [2, ${READ_CONCURRENCY}])`
+    )
+    t.alike(
+      scoped.documents.map((d) => d.documentId),
+      unscoped.documents.map((d) => d.documentId),
+      'scoped UTF-8 codepoint ordering matches HyperDB native key order'
+    )
+    t.is(scoped.next, null)
+
+    // Verify BMP \uE000 / \uFF01 sort BEFORE supplementary surrogate pairs (😀, 🚀).
+    const ordered = scoped.documents.map((d) => d.documentId)
+    t.ok(
+      ordered.indexOf('\uE000-pua') < ordered.indexOf('\uFF01-fullwidth'),
+      'BMP U+E000 precedes U+FF01'
+    )
+    t.ok(
+      ordered.indexOf('\uFF01-fullwidth') < ordered.indexOf('😀-smile'),
+      'BMP U+FF01 precedes supplementary U+1F600'
+    )
+    t.ok(
+      ordered.indexOf('😀-smile') < ordered.indexOf('😀a-smile-a'),
+      'surrogate pair prefix comparison advances by 2 UTF-16 code units'
+    )
+
+    // Pagination preserves cursor and bounded batching.
+    const page1 = await listDocumentPage(reader, 'ns', { limit: 5 }, unicodeIds)
+    t.is(page1.documents.length, 5)
+    t.is(page1.next, ordered[4])
+    const page2 = await listDocumentPage(reader, 'ns', { limit: 5, after: page1.next! }, unicodeIds)
+    t.alike(
+      page2.documents.map((d) => d.documentId),
+      ordered.slice(5, 10)
+    )
+  })
 })
