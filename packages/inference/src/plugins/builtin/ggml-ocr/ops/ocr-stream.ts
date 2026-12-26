@@ -1,5 +1,5 @@
 import { getModel } from '@/runtime/model-registry'
-import fs from 'bare-fs'
+import { promises as fsPromises } from 'bare-fs'
 import path from 'bare-path'
 import Buffer from 'bare-buffer'
 import { type OCRParams, type OCRTextBlock, type OCRStats } from '@/schemas/index'
@@ -94,7 +94,7 @@ export async function* ocr(
       const tempDir = getCacheDir('tmp')
       const suffix = `${Date.now()}-${Math.random().toString(16).slice(2)}`
       const tempPath = path.join(tempDir, `ocr-${suffix}.png`)
-      fs.writeFileSync(tempPath, Buffer.from(params.image.value, 'base64'))
+      await fsPromises.writeFile(tempPath, Buffer.from(params.image.value, 'base64'))
       imagePath = tempPath
       cleanupPath = tempPath
       break
@@ -102,7 +102,7 @@ export async function* ocr(
     case 'filePath': {
       imagePath = params.image.value
       try {
-        fs.accessSync(imagePath)
+        await fsPromises.access(imagePath)
       } catch (error: unknown) {
         throw new ImageFileNotFoundError(imagePath, error)
       }
@@ -151,7 +151,7 @@ export async function* ocr(
   } finally {
     if (cleanupPath) {
       try {
-        fs.unlinkSync(cleanupPath)
+        await fsPromises.unlink(cleanupPath)
       } catch {
         // Ignore cleanup errors
       }
