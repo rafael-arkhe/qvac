@@ -5,7 +5,21 @@ import fs from 'bare-fs'
 import { AbortController } from 'bare-abort-controller'
 
 import { ERR_CODES, computeSpaceId, createRag } from '../../src/index.js'
-import { MUTATIONS, type MutationRecord } from '../../src/db/records.js'
+import { READ_CONCURRENCY } from '../../src/limits.js'
+import {
+  CHUNKS,
+  DOCUMENTS,
+  MUTATIONS,
+  NATIVE_IDS,
+  SPACES,
+  type MutationRecord,
+  type SpaceRecord
+} from '../../src/db/records.js'
+import type { HyperDBReader } from '../../src/db/db-types.js'
+import { DEFAULT_VECTOR_ENCODING, decodeNativeId } from '../../src/db/encoding.js'
+import { scanSearch } from '../../src/search.js'
+import { indexSearch } from '../../src/vector-index/search.js'
+import type { OpenIndex } from '../../src/vector-index/registry.js'
 import {
   type NativeIndex,
   type NativeIndexModule,
@@ -1034,4 +1048,214 @@ test('snapshot files the sidecar does not name are removed on open, snapshot and
   fs.writeFileSync(`${base}.8.tvec.tmp.1.1.ab`, 'x')
   await again.dropNamespace({ name: 'ns' })
   t.alike(snapshotFiles(handle.dir), unrelated.sort(), 'drop removes every file of the namespace')
+})
+
+test('indexSearch batches NATIVE_IDS/CHUNKS/DOCUMENTS reads concurrently under bounded concurrency without changing ranking', async (t) => {
+  const handle = await openStore(t)
+  const rag = await openOn(t, handle)
+  const { spaceId } = await rag.createNamespace({ name: 'ns', space: SPACE })
+
+  const documents: EmbeddedDocumentInput[] = []
+  for (let i = 0; i < 20; i++) {
+    const id = `doc-${String(i).padStart(2, '0')}`
+    const weight = (i + 1) / 20
+    documents.push(
+      doc(id, spaceId, [
+        [`${id}-c0`, [weight, 1 - weight, 0]],
+        [`${id}-c1`, [weight * 0.9, 0, 1 - weight]]
+      ])
+    )
+  }
+  await rag.ingest({ namespace: 'ns', documents })
+  await rag.close()
+
+  await inspect(handle.store, async (rawReader) => {
+    const space = (await rawReader.get<SpaceRecord>(SPACES, { spaceId }))!
+    const nativeRows = await rawReader
+      .find<{ nativeId: Uint8Array }>(NATIVE_IDS, {
+        gte: { namespace: 'ns' },
+        lte: { namespace: 'ns' }
+      })
+      .toArray()
+    const allIds = nativeRows.map((row) => decodeNativeId(row.nativeId))
+
+    function wrapReader(inner: HyperDBReader) {
+      let inFlight = 0
+      let maxInFlight = 0
+      const maxByCollection = new Map<string, number>()
+      const inFlightByCollection = new Map<string, number>()
+      const callsByCollection = new Map<string, number>()
+      const reader: HyperDBReader = {
+        get: (async (collection: string, query: object) => {
+          inFlight++
+          if (inFlight > maxInFlight) maxInFlight = inFlight
+          const colInFlight = (inFlightByCollection.get(collection) ?? 0) + 1
+          inFlightByCollection.set(collection, colInFlight)
+          if (colInFlight > (maxByCollection.get(collection) ?? 0)) {
+            maxByCollection.set(collection, colInFlight)
+          }
+          callsByCollection.set(collection, (callsByCollection.get(collection) ?? 0) + 1)
+          try {
+            await delay(5)
+            return await inner.get(collection, query)
+          } finally {
+            inFlight--
+            inFlightByCollection.set(collection, (inFlightByCollection.get(collection) ?? 1) - 1)
+          }
+        }) as HyperDBReader['get'],
+        find: (collection, query, options) => inner.find(collection, query, options),
+        close: () => inner.close()
+      }
+      return {
+        reader,
+        stats: () => ({
+          maxInFlight,
+          maxByCollection: Object.fromEntries(maxByCollection),
+          callsByCollection: Object.fromEntries(callsByCollection)
+        })
+      }
+    }
+
+    const fakeIndex: OpenIndex = {
+      normalize: false,
+      storage: 'f32',
+      revision: () => 1,
+      rows: () => allIds.length,
+      async search(_rev, _query, want, allowlist) {
+        // Documents were ingested with ascending weights, so reverse gives highest scores first.
+        const pool = (allowlist ? Array.from(allowlist) : allIds).slice().reverse()
+        const k = Math.min(want, pool.length)
+        const ids = new BigUint64Array(k)
+        const scores = new Float32Array(k)
+        for (let i = 0; i < k; i++) {
+          ids[i] = pool[i]
+          scores[i] = 1 - i / (k + 1)
+        }
+        return { ids, scores, k }
+      }
+    }
+
+    const query = { vector: Float32Array.from([1, 0, 0]), spaceId }
+
+    // 1. Unscoped search with k = 1 exercises > READ_CONCURRENCY candidates while
+    //    attachDocumentDetails reads only 1 document, so DOCUMENTS concurrency must come from candidates().
+    const singleProbe = wrapReader(rawReader)
+    const singleHits = await indexSearch(
+      singleProbe.reader,
+      1,
+      space,
+      DEFAULT_VECTOR_ENCODING,
+      { namespace: 'ns' },
+      query,
+      1,
+      async () => fakeIndex,
+      { strict: true }
+    )
+    t.ok(Array.isArray(singleHits), 'indexSearch returned hits')
+    const singleStats = singleProbe.stats()
+    t.ok(
+      singleStats.maxInFlight >= 2 && singleStats.maxInFlight <= READ_CONCURRENCY,
+      `bounded concurrency (${singleStats.maxInFlight} in [2, ${READ_CONCURRENCY}])`
+    )
+    t.ok(
+      (singleStats.maxByCollection[NATIVE_IDS] ?? 0) >= 2 &&
+        (singleStats.maxByCollection[NATIVE_IDS] ?? 0) <= READ_CONCURRENCY,
+      'NATIVE_IDS reads batch concurrently under READ_CONCURRENCY'
+    )
+    t.ok(
+      (singleStats.maxByCollection[CHUNKS] ?? 0) >= 2 &&
+        (singleStats.maxByCollection[CHUNKS] ?? 0) <= READ_CONCURRENCY,
+      'CHUNKS reads batch concurrently under READ_CONCURRENCY'
+    )
+    t.ok(
+      (singleStats.maxByCollection[DOCUMENTS] ?? 0) >= 2 &&
+        (singleStats.maxByCollection[DOCUMENTS] ?? 0) <= READ_CONCURRENCY,
+      'DOCUMENTS reads batch concurrently under READ_CONCURRENCY'
+    )
+
+    // 2. Full ranking parity against scanSearch with multiple chunks per document.
+    const fullProbe = wrapReader(rawReader)
+    const fullHits = await indexSearch(
+      fullProbe.reader,
+      1,
+      space,
+      DEFAULT_VECTOR_ENCODING,
+      { namespace: 'ns' },
+      query,
+      20,
+      async () => fakeIndex,
+      { strict: true }
+    )
+    const expectedHits = await scanSearch(
+      rawReader,
+      space,
+      DEFAULT_VECTOR_ENCODING,
+      { namespace: 'ns' },
+      query,
+      20,
+      { strict: true }
+    )
+    t.ok(Array.isArray(fullHits), 'full indexSearch returned hits')
+    t.alike(
+      (fullHits as SearchHit[]).map((h) => h.chunkId),
+      expectedHits.map((h) => h.chunkId),
+      'deterministic ranking matches scanSearch exactly'
+    )
+
+    // 3. Scoped search exercises nativeIdsOf() bounded batching.
+    const scopedProbe = wrapReader(rawReader)
+    const scopedIds = Array.from({ length: 12 }, (_, i) => `doc-${String(i).padStart(2, '0')}`)
+    const scopedHits = await indexSearch(
+      scopedProbe.reader,
+      1,
+      space,
+      DEFAULT_VECTOR_ENCODING,
+      { namespace: 'ns', documentIds: scopedIds },
+      query,
+      5,
+      async () => fakeIndex,
+      { strict: true }
+    )
+    const expectedScoped = await scanSearch(
+      rawReader,
+      space,
+      DEFAULT_VECTOR_ENCODING,
+      { namespace: 'ns', documentIds: scopedIds },
+      query,
+      5,
+      { strict: true }
+    )
+    t.ok(Array.isArray(scopedHits), 'scoped indexSearch returned hits')
+    t.alike(
+      (scopedHits as SearchHit[]).map((h) => h.chunkId),
+      expectedScoped.map((h) => h.chunkId),
+      'scoped ranking matches scanSearch exactly'
+    )
+    t.ok(
+      scopedProbe.stats().maxInFlight >= 2 && scopedProbe.stats().maxInFlight <= READ_CONCURRENCY,
+      'scoped search respects READ_CONCURRENCY bound'
+    )
+
+    // 4. Negative test: already-aborted AbortSignal fails closed with OPERATION_CANCELLED.
+    const abortProbe = wrapReader(rawReader)
+    const controller = new AbortController()
+    controller.abort(new Error('already cancelled'))
+    await rejectsWithCode(
+      t,
+      indexSearch(
+        abortProbe.reader,
+        1,
+        space,
+        DEFAULT_VECTOR_ENCODING,
+        { namespace: 'ns' },
+        query,
+        5,
+        async () => fakeIndex,
+        { strict: true, signal: controller.signal }
+      ),
+      ERR_CODES.OPERATION_CANCELLED,
+      'already-aborted signal fails closed'
+    )
+    t.is(abortProbe.stats().maxInFlight, 0, 'aborted search issues zero reader.get calls')
+  })
 })

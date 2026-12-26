@@ -1,4 +1,5 @@
 import { QvacErrorRAG, ERR_CODES } from './errors.js'
+import { READ_CONCURRENCY } from './limits.js'
 import { CHUNKS, DOCUMENTS, type ChunkRecord, type DocumentRecord } from './db/records.js'
 import type { HyperDBReader } from './db/db-types.js'
 import type { ValidList, ValidRead } from './input.js'
@@ -111,12 +112,20 @@ export async function listDocumentPage(
     const ids = Array.from(new Set(documentIds))
       .filter((id) => after === undefined || compareKeys(id, after) > 0)
       .sort(compareKeys)
-    for (const documentId of ids) {
-      if (found.length > limit) break
-      const document = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      if (!document) continue
-      if (!includeRetired && isRetiredDocument(document)) continue
-      found.push(document)
+    let cursor = 0
+    while (cursor < ids.length && found.length <= limit) {
+      const batchSize = Math.min(limit + 1 - found.length, READ_CONCURRENCY)
+      const batch = ids.slice(cursor, cursor + batchSize)
+      cursor += batch.length
+      const records = await Promise.all(
+        batch.map((documentId) => reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId }))
+      )
+      for (const document of records) {
+        if (!document) continue
+        if (!includeRetired && isRetiredDocument(document)) continue
+        found.push(document)
+        if (found.length > limit) break
+      }
     }
   }
 
@@ -141,13 +150,16 @@ function toSummary(document: DocumentRecord): DocumentSummary {
 
 // Code point order, which is the UTF-8 byte order HyperDB sorts keys in.
 function compareKeys(a: string, b: string): number {
-  const left = Array.from(a)
-  const right = Array.from(b)
-  for (let i = 0; i < Math.min(left.length, right.length); i++) {
-    const diff = (left[i].codePointAt(0) ?? 0) - (right[i].codePointAt(0) ?? 0)
-    if (diff !== 0) return diff
+  let i = 0
+  let j = 0
+  while (i < a.length && j < b.length) {
+    const left = a.codePointAt(i) ?? 0
+    const right = b.codePointAt(j) ?? 0
+    if (left !== right) return left - right
+    i += left > 0xffff ? 2 : 1
+    j += right > 0xffff ? 2 : 1
   }
-  return left.length - right.length
+  return a.length - i - (b.length - j)
 }
 
 // Same code and message as a document the namespace doesn't have, so a scoped

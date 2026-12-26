@@ -24,6 +24,7 @@ import {
 } from '../search.js'
 import { selectDiverse } from '../diversify.js'
 import { QvacErrorRAG, ERR_CODES } from '../errors.js'
+import { READ_CONCURRENCY } from '../limits.js'
 import { isRetiredDocument } from '../memory.js'
 import { PADDING_ID, TURBOVEC_MAX_COMPONENT, type NativeSearchResult } from './native.js'
 import { normalizeRows, type OpenIndex } from './registry.js'
@@ -90,17 +91,6 @@ export async function indexSearch(
 
   const { perDocument, minScore } = options
 
-  async function isRetired(documentId: string): Promise<boolean> {
-    if (!retiredCache) return false
-    let retired = retiredCache.get(documentId)
-    if (retired === undefined) {
-      const doc = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      retired = doc ? isRetiredDocument(doc) : false
-      retiredCache.set(documentId, retired)
-    }
-    return retired
-  }
-
   // The top `want` candidates, rescored exactly and sorted.
   async function candidates(
     want: number
@@ -126,26 +116,70 @@ export async function indexSearch(
     let margin = 0
     let marginBelow = 0
     let skippedRetired = false
-    for (let slot = 0; slot < result.k; slot++) {
-      const id = result.ids[slot]
-      if (id === PADDING_ID) break
-      const chunk = await readChunk(reader, namespace, id)
-      if (!chunk || (allowed && !allowed.has(chunk.documentId))) continue
-      if (await isRetired(chunk.documentId)) {
-        skippedRetired = true
-        continue
+    let count = 0
+    while (count < result.k && result.ids[count] !== PADDING_ID) count++
+
+    for (let start = 0; start < count; start += READ_CONCURRENCY) {
+      throwIfAborted(options.signal)
+      const end = Math.min(count, start + READ_CONCURRENCY)
+      const nativeRows = await Promise.all(
+        Array.from({ length: end - start }, (_, offset) =>
+          reader.get<NativeIdRecord>(NATIVE_IDS, {
+            namespace,
+            nativeId: encodeNativeId(result.ids[start + offset])
+          })
+        )
+      )
+      const chunks = await Promise.all(
+        nativeRows.map((row) => {
+          if (!row || (allowed && !allowed.has(row.documentId))) return Promise.resolve(null)
+          return reader.get<ChunkRecord>(CHUNKS, {
+            namespace,
+            documentId: row.documentId,
+            generation: row.generation,
+            ordinal: row.ordinal
+          })
+        })
+      )
+      if (retiredCache) {
+        const missingDocs = new Set<string>()
+        for (const chunk of chunks) {
+          if (!chunk || (allowed && !allowed.has(chunk.documentId))) continue
+          if (!retiredCache.has(chunk.documentId)) missingDocs.add(chunk.documentId)
+        }
+        if (missingDocs.size > 0) {
+          const docIds = Array.from(missingDocs)
+          const docs = await Promise.all(
+            docIds.map((documentId) =>
+              reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+            )
+          )
+          for (let i = 0; i < docIds.length; i++) {
+            const doc = docs[i]
+            retiredCache.set(docIds[i], doc ? isRetiredDocument(doc) : false)
+          }
+        }
       }
-      checkStoredVector(chunk, dims, encoding)
-      decodeVectorInto(chunk.vector, stored, 0, dims, encoding)
-      let score = dot(query.vector, stored, 0)
-      if (cosine) {
-        const denominator = queryNorm * norm(stored, 0, dims)
-        score = denominator === 0 ? 0 : score / denominator
-      }
-      hits.push(toHit(chunk, score))
-      if (slot >= want) {
-        margin++
-        if (minScore !== undefined && score < minScore) marginBelow++
+      for (let offset = 0; offset < chunks.length; offset++) {
+        const chunk = chunks[offset]
+        if (!chunk || (allowed && !allowed.has(chunk.documentId))) continue
+        if (retiredCache?.get(chunk.documentId)) {
+          skippedRetired = true
+          continue
+        }
+        checkStoredVector(chunk, dims, encoding)
+        decodeVectorInto(chunk.vector, stored, 0, dims, encoding)
+        let score = dot(query.vector, stored, 0)
+        if (cosine) {
+          const denominator = queryNorm * norm(stored, 0, dims)
+          score = denominator === 0 ? 0 : score / denominator
+        }
+        hits.push(toHit(chunk, score))
+        const slot = start + offset
+        if (slot >= want) {
+          margin++
+          if (minScore !== undefined && score < minScore) marginBelow++
+        }
       }
     }
     throwIfAborted(options.signal)
@@ -319,48 +353,45 @@ async function untilAborted<T>(pending: Promise<T>, signal: AbortSignal | undefi
   }
 }
 
-async function readChunk(
-  reader: HyperDBReader,
-  namespace: string,
-  id: bigint
-): Promise<ChunkRecord | null> {
-  const row = await reader.get<NativeIdRecord>(NATIVE_IDS, {
-    namespace,
-    nativeId: encodeNativeId(id)
-  })
-  if (!row) return null
-  return await reader.get<ChunkRecord>(CHUNKS, {
-    namespace,
-    documentId: row.documentId,
-    generation: row.generation,
-    ordinal: row.ordinal
-  })
-}
-
 // A generation's native IDs are allocated in one run, so two reads usually
 // give the whole range. Anything else falls back to reading every chunk.
 async function nativeIdsOf(
   reader: HyperDBReader,
   documents: DocumentRecord[]
 ): Promise<BigUint64Array> {
+  const nonEmpty = documents.filter((document) => document.chunkCount > 0)
   const ids: bigint[] = []
-  for (const document of documents) {
-    const { namespace, documentId, generation, chunkCount } = document
-    if (chunkCount === 0) continue
-    const key = { namespace, documentId, generation }
-    const [first, last] = await Promise.all([
-      reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: 0 }),
-      reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: chunkCount - 1 })
-    ])
-    if (first && last) {
-      const start = decodeNativeId(first.nativeId)
-      if (decodeNativeId(last.nativeId) - start === BigInt(chunkCount - 1)) {
-        for (let i = 0; i < chunkCount; i++) ids.push(start + BigInt(i))
-        continue
+  const batchSize = Math.max(1, Math.floor(READ_CONCURRENCY / 2))
+  for (let start = 0; start < nonEmpty.length; start += batchSize) {
+    const batch = nonEmpty.slice(start, start + batchSize)
+    const bounds = await Promise.all(
+      batch.map(async (document) => {
+        const { namespace, documentId, generation, chunkCount } = document
+        const key = { namespace, documentId, generation }
+        if (chunkCount === 1) {
+          const only = await reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: 0 })
+          return [only, only] as const
+        }
+        return await Promise.all([
+          reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: 0 }),
+          reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: chunkCount - 1 })
+        ])
+      })
+    )
+    for (let i = 0; i < batch.length; i++) {
+      const { namespace, documentId, generation, chunkCount } = batch[i]
+      const [first, last] = bounds[i]
+      if (first && last) {
+        const firstId = decodeNativeId(first.nativeId)
+        if (decodeNativeId(last.nativeId) - firstId === BigInt(chunkCount - 1)) {
+          for (let j = 0; j < chunkCount; j++) ids.push(firstId + BigInt(j))
+          continue
+        }
       }
-    }
-    for await (const chunk of reader.find<ChunkRecord>(CHUNKS, { gte: key, lte: key })) {
-      ids.push(decodeNativeId(chunk.nativeId))
+      const key = { namespace, documentId, generation }
+      for await (const chunk of reader.find<ChunkRecord>(CHUNKS, { gte: key, lte: key })) {
+        ids.push(decodeNativeId(chunk.nativeId))
+      }
     }
   }
   return BigUint64Array.from(ids)
