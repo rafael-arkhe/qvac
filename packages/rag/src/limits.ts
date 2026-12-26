@@ -8,6 +8,9 @@ export const MAX_ROW_BYTES = 8 * 1024 * 1024
 // a store holds can be exported and imported again.
 export const MAX_GENERATION = 2 ** 32
 
+// Maximum number of concurrent HyperDB point reads per batch window.
+export const READ_CONCURRENCY = 16
+
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
 
 // A lone surrogate is stored as U+FFFD, so it would hash and compare as one
