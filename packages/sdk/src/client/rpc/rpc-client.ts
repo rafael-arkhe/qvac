@@ -64,6 +64,9 @@ import {
   resetConnectionTracking
 } from './profiling'
 import type { BrowserFiles } from '@/client/rpc/browser-files'
+import type { DuplexWritable, DuplexReadable, DuplexSession } from './rpc-duplex'
+
+export type { DuplexWritable, DuplexReadable, DuplexSession }
 
 const logger = getClientLogger()
 
@@ -825,21 +828,6 @@ async function* streamProfiled<T extends Request>(
       recordClientStreamEvents(timings, profilingMeta)
     }
   }
-}
-
-export interface DuplexWritable {
-  write(chunk: Uint8Array): void
-  end(): void
-  destroy(): void
-}
-
-export interface DuplexReadable extends AsyncIterable<Buffer | string> {
-  destroy(): void
-}
-
-export interface DuplexSession {
-  requestStream: DuplexWritable
-  responseStream: DuplexReadable
 }
 
 // bare-rpc's own teardown can destroy the duplex streams with the raw
