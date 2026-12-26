@@ -29,6 +29,7 @@ const NATIVE_LANGUAGE_ERROR = /unsupported languages|only compatible with englis
  * inference engines by swapping the import.
  */
 class OcrGgml {
+    supportsBufferInput = true;
     opts;
     logger;
     addon;
@@ -228,13 +229,31 @@ class OcrGgml {
         }
         const response = this._job.start();
         try {
-            if (typeof input.path !== "string") {
+            let imageInput;
+            if (input && "buffer" in input && input.buffer !== undefined) {
+                const rawBuffer = input.buffer;
+                const buf = Buffer.isBuffer(rawBuffer)
+                    ? rawBuffer
+                    : rawBuffer instanceof Uint8Array
+                        ? Buffer.from(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength)
+                        : null;
+                if (!buf) {
+                    throw new error_1.QvacErrorAddonOcrGgml({
+                        code: error_1.ERR_CODES.INVALID_IMAGE_OR_INSUFFICIENT_DATA,
+                        adds: "<buffer>",
+                    });
+                }
+                imageInput = this._prepareImageBuffer(buf, "<buffer>");
+            }
+            else if (input && typeof input.path === "string" && input.path.length > 0) {
+                imageInput = this._readImage(input.path);
+            }
+            else {
                 throw new error_1.QvacErrorAddonOcrGgml({
                     code: error_1.ERR_CODES.MISSING_REQUIRED_PARAMETER,
-                    adds: "path",
+                    adds: "path or buffer",
                 });
             }
-            const imageInput = this._readImage(input.path);
             await this.addon.runJob({
                 type: "image",
                 input: imageInput,
@@ -255,11 +274,14 @@ class OcrGgml {
     _readImage(imagePath) {
         this.logger.debug("Reading image from path:", imagePath);
         const contents = fs.readFileSync(imagePath);
+        return this._prepareImageBuffer(contents, imagePath);
+    }
+    _prepareImageBuffer(contents, sourceLabel) {
         if (!contents || contents.length < 4) {
             this.logger.error("Invalid image file or insufficient data");
             throw new error_1.QvacErrorAddonOcrGgml({
                 code: error_1.ERR_CODES.INVALID_IMAGE_OR_INSUFFICIENT_DATA,
-                adds: imagePath,
+                adds: sourceLabel,
             });
         }
         // JPEG: starts with 0xFF 0xD8
@@ -275,12 +297,12 @@ class OcrGgml {
         }
         // BMP: 'BM'
         if (contents[0] === 0x42 && contents[1] === 0x4d) {
-            return this._decodeBmp(contents, imagePath);
+            return this._decodeBmp(contents, sourceLabel);
         }
         this.logger.error("Unsupported image format");
         throw new error_1.QvacErrorAddonOcrGgml({
             code: error_1.ERR_CODES.UNSUPPORTED_IMAGE_FORMAT,
-            adds: imagePath,
+            adds: sourceLabel,
         });
     }
     _decodeBmp(contents, imagePath) {
@@ -400,6 +422,8 @@ class OcrGgml {
             backend: this._backendInfo,
         });
     }
+    /** Advertises direct in-memory Buffer support on `run({ buffer })`. */
+    static supportsBufferInput = true;
     /** Inference Manager hooks (parity with ocr-onnx) */
     static inferenceManagerConfig = {
         noAdditionalDownload: true,

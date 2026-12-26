@@ -172,6 +172,7 @@ export interface RuntimeStats {
  * inference engines by swapping the import.
  */
 export declare class OcrGgml {
+    readonly supportsBufferInput = true;
     opts: {
         stats?: boolean;
     };
@@ -204,10 +205,13 @@ export declare class OcrGgml {
      * by OpenCV in C++); BMP is decoded in JS to raw RGB.
      */
     private _readImage;
+    private _prepareImageBuffer;
     private _decodeBmp;
     private _addonOutputCallback;
     /** Inference Manager diagnostics hook (parity with ocr-onnx). */
     _getDiagnosticsJSON(): string;
+    /** Advertises direct in-memory Buffer support on `run({ buffer })`. */
+    static readonly supportsBufferInput = true;
     /** Inference Manager hooks (parity with ocr-onnx) */
     static inferenceManagerConfig: {
         noAdditionalDownload: boolean;
