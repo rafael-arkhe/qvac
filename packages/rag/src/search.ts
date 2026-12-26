@@ -57,9 +57,9 @@ export async function scanSearch(
   if (scope.documentIds !== undefined && scope.documentIds.length === 0) return []
 
   const includeRetired = options.includeRetired === true
-  const ranges = await resolveRanges(reader, scope, options.strict, includeRetired)
-  const retiredCache =
-    scope.documentIds === undefined && !includeRetired ? new Map<string, boolean>() : null
+  const documentCache = new Map<string, DocumentRecord | null>()
+  const ranges = await resolveRanges(reader, scope, options.strict, includeRetired, documentCache)
+  const checkRetired = scope.documentIds === undefined && !includeRetired
   const cosine = space.metric === 'cosine'
   const queryNorm = cosine ? norm(query, 0, query.length) : 1
   const dims = space.dimensions
@@ -110,17 +110,16 @@ export async function scanSearch(
 
   for (const range of ranges) {
     for await (const chunk of reader.find<ChunkRecord>(CHUNKS, range)) {
-      if (retiredCache) {
-        let retired = retiredCache.get(chunk.documentId)
-        if (retired === undefined) {
-          const doc = await reader.get<DocumentRecord>(DOCUMENTS, {
+      if (checkRetired) {
+        let doc = documentCache.get(chunk.documentId)
+        if (!documentCache.has(chunk.documentId)) {
+          doc = await reader.get<DocumentRecord>(DOCUMENTS, {
             namespace: scope.namespace,
             documentId: chunk.documentId
           })
-          retired = doc ? isRetiredDocument(doc) : false
-          retiredCache.set(chunk.documentId, retired)
+          documentCache.set(chunk.documentId, doc)
         }
-        if (retired) continue
+        if (doc && isRetiredDocument(doc)) continue
       }
       checkStoredVector(chunk, dims, encoding)
       decodeVectorInto(chunk.vector, vectors, batch.length * dims, dims, encoding)
@@ -141,7 +140,7 @@ export async function scanSearch(
     for (const kept of held) for (const entry of kept) ranked.push(entry.hit)
     hits = selectDiverse(sortHits(ranked, scope), k, perDocument)
   }
-  await attachDocumentDetails(reader, scope.namespace, hits)
+  await attachDocumentDetails(reader, scope.namespace, hits, documentCache)
   return hits
 }
 
@@ -281,13 +280,15 @@ async function resolveRanges(
   reader: HyperDBReader,
   scope: SearchScope,
   strict: boolean,
-  includeRetired: boolean
+  includeRetired: boolean,
+  documentCache: Map<string, DocumentRecord | null>
 ): Promise<object[]> {
   const { namespace, documentIds } = scope
   if (documentIds === undefined) {
     return [{ gte: { namespace }, lte: { namespace } }]
   }
   return (await resolveDocuments(reader, scope, strict, includeRetired)).map((document) => {
+    documentCache.set(document.documentId, document)
     const key = { namespace, documentId: document.documentId, generation: document.generation }
     return { gte: key, lte: key }
   })

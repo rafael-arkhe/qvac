@@ -44,6 +44,8 @@ const MAX_POOL = 4096
 // than the scan's range reads. Once the next window would reach 1/SCAN_SHARE of
 // the rows in scope, or can't grow past MAX_POOL, the exact scan answers instead.
 const SCAN_SHARE = 8
+// Bounded concurrency for HyperDB point reads in candidate rescoring and allowlist loading.
+const READ_CONCURRENCY = 16
 
 // Index search with the same contract as `scanSearch`. The index proposes
 // candidates; every hit is then read back through `nativeIds` from the same
@@ -71,18 +73,20 @@ export async function indexSearch(
 
   const { namespace } = scope
   const includeRetired = options.includeRetired === true
+  const documentCache = new Map<string, DocumentRecord | null>()
+  const pendingDocuments = new Map<string, Promise<DocumentRecord | null>>()
   let allowed: Set<string> | null = null
   let allowlist: BigUint64Array | null = null
   let documents: DocumentRecord[] = []
   if (scope.documentIds !== undefined) {
     documents = await resolveDocuments(reader, scope, options.strict, includeRetired)
+    for (const document of documents) documentCache.set(document.documentId, document)
     allowed = new Set(documents.map((document) => document.documentId))
     allowlist = await nativeIdsOf(reader, documents)
     if (allowlist.length === 0) return []
   }
 
-  const retiredCache =
-    scope.documentIds === undefined && !includeRetired ? new Map<string, boolean>() : null
+  const checkRetired = scope.documentIds === undefined && !includeRetired
   const dims = space.dimensions
   const cosine = space.metric === 'cosine'
   const queryNorm = cosine ? norm(query.vector, 0, dims) : 1
@@ -90,15 +94,27 @@ export async function indexSearch(
 
   const { perDocument, minScore } = options
 
+  async function getDocument(documentId: string): Promise<DocumentRecord | null> {
+    if (documentCache.has(documentId)) return documentCache.get(documentId) ?? null
+    const inflight = pendingDocuments.get(documentId)
+    if (inflight) return await inflight
+    const pending = reader
+      .get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
+      .then((doc) => {
+        documentCache.set(documentId, doc)
+        return doc
+      })
+      .finally(() => {
+        pendingDocuments.delete(documentId)
+      })
+    pendingDocuments.set(documentId, pending)
+    return await pending
+  }
+
   async function isRetired(documentId: string): Promise<boolean> {
-    if (!retiredCache) return false
-    let retired = retiredCache.get(documentId)
-    if (retired === undefined) {
-      const doc = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      retired = doc ? isRetiredDocument(doc) : false
-      retiredCache.set(documentId, retired)
-    }
-    return retired
+    if (!checkRetired) return false
+    const doc = await getDocument(documentId)
+    return doc ? isRetiredDocument(doc) : false
   }
 
   // The top `want` candidates, rescored exactly and sorted.
@@ -126,26 +142,42 @@ export async function indexSearch(
     let margin = 0
     let marginBelow = 0
     let skippedRetired = false
-    for (let slot = 0; slot < result.k; slot++) {
-      const id = result.ids[slot]
-      if (id === PADDING_ID) break
-      const chunk = await readChunk(reader, namespace, id)
-      if (!chunk || (allowed && !allowed.has(chunk.documentId))) continue
-      if (await isRetired(chunk.documentId)) {
-        skippedRetired = true
-        continue
+    let slotCount = 0
+    while (slotCount < result.k && result.ids[slotCount] !== PADDING_ID) slotCount++
+    for (let start = 0; start < slotCount; start += READ_CONCURRENCY) {
+      throwIfAborted(options.signal)
+      const end = Math.min(slotCount, start + READ_CONCURRENCY)
+      const slots: Array<Promise<ChunkRecord | 'retired' | null>> = []
+      for (let slot = start; slot < end; slot++) {
+        const id = result.ids[slot]
+        slots.push(
+          readChunk(reader, namespace, id).then(async (chunk) => {
+            if (!chunk || (allowed && !allowed.has(chunk.documentId))) return null
+            if (await isRetired(chunk.documentId)) return 'retired' as const
+            return chunk
+          })
+        )
       }
-      checkStoredVector(chunk, dims, encoding)
-      decodeVectorInto(chunk.vector, stored, 0, dims, encoding)
-      let score = dot(query.vector, stored, 0)
-      if (cosine) {
-        const denominator = queryNorm * norm(stored, 0, dims)
-        score = denominator === 0 ? 0 : score / denominator
-      }
-      hits.push(toHit(chunk, score))
-      if (slot >= want) {
-        margin++
-        if (minScore !== undefined && score < minScore) marginBelow++
+      const resolved = await Promise.all(slots)
+      for (let i = 0; i < resolved.length; i++) {
+        const entry = resolved[i]
+        if (entry === null) continue
+        if (entry === 'retired') {
+          skippedRetired = true
+          continue
+        }
+        checkStoredVector(entry, dims, encoding)
+        decodeVectorInto(entry.vector, stored, 0, dims, encoding)
+        let score = dot(query.vector, stored, 0)
+        if (cosine) {
+          const denominator = queryNorm * norm(stored, 0, dims)
+          score = denominator === 0 ? 0 : score / denominator
+        }
+        hits.push(toHit(entry, score))
+        if (start + i >= want) {
+          margin++
+          if (minScore !== undefined && score < minScore) marginBelow++
+        }
       }
     }
     throwIfAborted(options.signal)
@@ -172,7 +204,17 @@ export async function indexSearch(
     if (found.pastFloor || pool >= found.available) break
     const window = { hits: found.hits, ranked }
     if (
-      await selectionComplete(reader, namespace, listed, window, k, perDocument, includeRetired)
+      await selectionComplete(
+        reader,
+        namespace,
+        listed,
+        window,
+        k,
+        perDocument,
+        includeRetired,
+        getDocument,
+        documentCache
+      )
     ) {
       break
     }
@@ -183,7 +225,7 @@ export async function indexSearch(
     pool = next
   }
 
-  await attachDocumentDetails(reader, namespace, selected)
+  await attachDocumentDetails(reader, namespace, selected, documentCache)
   return selected
 }
 
@@ -199,22 +241,18 @@ async function selectionComplete(
   window: { hits: SearchHit[]; ranked: SearchHit[] },
   k: number,
   perDocument: number,
-  includeRetired: boolean
+  includeRetired: boolean,
+  getDocument: (documentId: string) => Promise<DocumentRecord | null>,
+  documentCache: Map<string, DocumentRecord | null>
 ): Promise<boolean> {
   const inWindow = countByDocument(window.hits)
   const inRanked = countByDocument(window.ranked)
-  const chunkCounts = new Map(listed?.map((document) => [document.documentId, document.chunkCount]))
 
   // A window hit below `minScore` puts the document's later chunks below it too.
   async function mayHoldMore(documentId: string, count: number): Promise<boolean> {
     if (count < (inWindow.get(documentId) ?? 0)) return false
-    let chunkCount = chunkCounts.get(documentId)
-    if (chunkCount === undefined) {
-      const document = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      chunkCount = document?.chunkCount ?? 0
-      chunkCounts.set(documentId, chunkCount)
-    }
-    return chunkCount > count
+    const document = await getDocument(documentId)
+    return (document?.chunkCount ?? 0) > count
   }
 
   let chosen = 0
@@ -228,7 +266,7 @@ async function selectionComplete(
     if (
       round === 0 &&
       chosen < k &&
-      (await anyOutside(reader, namespace, listed, inWindow, includeRetired))
+      (await anyOutside(reader, namespace, listed, inWindow, includeRetired, documentCache))
     ) {
       return false
     }
@@ -251,7 +289,8 @@ async function anyOutside(
   namespace: string,
   listed: DocumentRecord[] | null,
   inWindow: Map<string, number>,
-  includeRetired: boolean
+  includeRetired: boolean,
+  documentCache: Map<string, DocumentRecord | null>
 ): Promise<boolean> {
   const outside = (document: DocumentRecord) =>
     document.chunkCount > 0 &&
@@ -260,6 +299,7 @@ async function anyOutside(
   if (listed) return listed.some(outside)
   const range = { gte: { namespace }, lte: { namespace } }
   for await (const document of reader.find<DocumentRecord>(DOCUMENTS, range)) {
+    documentCache.set(document.documentId, document)
     if (outside(document)) return true
   }
   return false
@@ -344,23 +384,34 @@ async function nativeIdsOf(
   documents: DocumentRecord[]
 ): Promise<BigUint64Array> {
   const ids: bigint[] = []
-  for (const document of documents) {
-    const { namespace, documentId, generation, chunkCount } = document
-    if (chunkCount === 0) continue
-    const key = { namespace, documentId, generation }
-    const [first, last] = await Promise.all([
-      reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: 0 }),
-      reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: chunkCount - 1 })
-    ])
-    if (first && last) {
-      const start = decodeNativeId(first.nativeId)
-      if (decodeNativeId(last.nativeId) - start === BigInt(chunkCount - 1)) {
-        for (let i = 0; i < chunkCount; i++) ids.push(start + BigInt(i))
-        continue
-      }
-    }
-    for await (const chunk of reader.find<ChunkRecord>(CHUNKS, { gte: key, lte: key })) {
-      ids.push(decodeNativeId(chunk.nativeId))
+  const nonEmpty = documents.filter((document) => document.chunkCount > 0)
+  for (let start = 0; start < nonEmpty.length; start += READ_CONCURRENCY) {
+    const batch = nonEmpty.slice(start, start + READ_CONCURRENCY)
+    const batchIds = await Promise.all(
+      batch.map(async (document) => {
+        const { namespace, documentId, generation, chunkCount } = document
+        const key = { namespace, documentId, generation }
+        const [first, last] = await Promise.all([
+          reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: 0 }),
+          reader.get<ChunkRecord>(CHUNKS, { ...key, ordinal: chunkCount - 1 })
+        ])
+        if (first && last) {
+          const firstId = decodeNativeId(first.nativeId)
+          if (decodeNativeId(last.nativeId) - firstId === BigInt(chunkCount - 1)) {
+            const run: bigint[] = []
+            for (let i = 0; i < chunkCount; i++) run.push(firstId + BigInt(i))
+            return run
+          }
+        }
+        const fallback: bigint[] = []
+        for await (const chunk of reader.find<ChunkRecord>(CHUNKS, { gte: key, lte: key })) {
+          fallback.push(decodeNativeId(chunk.nativeId))
+        }
+        return fallback
+      })
+    )
+    for (const docIds of batchIds) {
+      for (const id of docIds) ids.push(id)
     }
   }
   return BigUint64Array.from(ids)

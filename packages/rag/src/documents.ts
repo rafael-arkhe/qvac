@@ -11,6 +11,8 @@ import type {
   MemoryAuditTrail
 } from './types.js'
 
+const LIST_READ_CONCURRENCY = 16
+
 // One page of one generation, read from a single snapshot. Vectors stay out.
 export async function readDocumentPage(
   reader: HyperDBReader,
@@ -111,12 +113,21 @@ export async function listDocumentPage(
     const ids = Array.from(new Set(documentIds))
       .filter((id) => after === undefined || compareKeys(id, after) > 0)
       .sort(compareKeys)
-    for (const documentId of ids) {
-      if (found.length > limit) break
-      const document = await reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId })
-      if (!document) continue
-      if (!includeRetired && isRetiredDocument(document)) continue
-      found.push(document)
+    for (
+      let start = 0;
+      start < ids.length && found.length <= limit;
+      start += LIST_READ_CONCURRENCY
+    ) {
+      const batch = ids.slice(start, start + LIST_READ_CONCURRENCY)
+      const documents = await Promise.all(
+        batch.map((documentId) => reader.get<DocumentRecord>(DOCUMENTS, { namespace, documentId }))
+      )
+      for (const document of documents) {
+        if (!document) continue
+        if (!includeRetired && isRetiredDocument(document)) continue
+        found.push(document)
+        if (found.length > limit) break
+      }
     }
   }
 

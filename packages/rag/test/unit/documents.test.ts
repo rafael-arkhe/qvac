@@ -2,7 +2,9 @@ import test from 'brittle'
 
 import { ERR_CODES, createRag } from '../../src/index.js'
 import { DOCUMENTS, type DocumentRecord } from '../../src/db/records.js'
-import { doc, mutate, openRag, rejectsWithCode } from './helpers.js'
+import type { HyperDBReader } from '../../src/db/db-types.js'
+import { listDocumentPage } from '../../src/documents.js'
+import { delay, doc, inspect, mutate, openRag, rejectsWithCode } from './helpers.js'
 import type { DocumentPage, EmbeddedDocumentInput } from '../../src/types.js'
 
 function chunked(id: string, spaceId: string, count: number): EmbeddedDocumentInput {
@@ -289,4 +291,50 @@ test('a scoped handle reads and lists only its granted documents', async (t) => 
     'a namespace-wide handle lists the namespace, nothing from another'
   )
   t.is((await wide.readDocument({ documentId: 'secret' })).chunks.length, 1)
+})
+
+test('listDocumentPage batches scoped documentIds reads with bounded concurrency', async (t) => {
+  const { rag, store, spaceId } = await openRag(t)
+  await rag.ingest({
+    namespace: 'ns',
+    documents: ['d1', 'd2', 'd3', 'd4', 'd5', 'd6'].map((id) => chunked(id, spaceId, 1))
+  })
+  await rag.close()
+
+  await inspect(store, async (snapshot) => {
+    let inFlight = 0
+    let maxInFlight = 0
+    const reader: HyperDBReader = {
+      get: (async (collection: string, query: object) => {
+        inFlight++
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        try {
+          await delay(2)
+          return await snapshot.get(collection, query)
+        } finally {
+          inFlight--
+        }
+      }) as HyperDBReader['get'],
+      find: ((collection: string, query?: object, options?: { limit?: number }) =>
+        snapshot.find(collection, query, options)) as HyperDBReader['find'],
+      close: () => snapshot.close()
+    }
+
+    const page = await listDocumentPage(reader, 'ns', { limit: 3 }, [
+      'd5',
+      'd1',
+      'missing',
+      'd4',
+      'd2',
+      'd3',
+      'd6'
+    ])
+    t.alike(
+      page.documents.map((d) => d.documentId),
+      ['d1', 'd2', 'd3'],
+      'key order preserved across batched reads'
+    )
+    t.is(page.next, 'd3', 'pagination cursor preserved')
+    t.ok(maxInFlight >= 2, `listDocumentPage ran concurrently (maxInFlight=${maxInFlight})`)
+  })
 })

@@ -5,12 +5,26 @@ import fs from 'bare-fs'
 import { AbortController } from 'bare-abort-controller'
 
 import { ERR_CODES, computeSpaceId, createRag } from '../../src/index.js'
-import { MUTATIONS, type MutationRecord } from '../../src/db/records.js'
+import {
+  DOCUMENTS,
+  MUTATIONS,
+  NAMESPACES,
+  NATIVE_IDS,
+  SPACES,
+  type MutationRecord,
+  type NamespaceRecord,
+  type NativeIdRecord,
+  type SpaceRecord
+} from '../../src/db/records.js'
+import { decodeNativeId } from '../../src/db/encoding.js'
+import type { HyperDBReader } from '../../src/db/db-types.js'
 import {
   type NativeIndex,
   type NativeIndexModule,
   type NativeSearchResult
 } from '../../src/vector-index/native.js'
+import type { OpenIndex } from '../../src/vector-index/registry.js'
+import { indexSearch } from '../../src/vector-index/search.js'
 import {
   createSnapshotStore,
   type FileSystem,
@@ -1034,4 +1048,132 @@ test('snapshot files the sidecar does not name are removed on open, snapshot and
   fs.writeFileSync(`${base}.8.tvec.tmp.1.1.ab`, 'x')
   await again.dropNamespace({ name: 'ns' })
   t.alike(snapshotFiles(handle.dir), unrelated.sort(), 'drop removes every file of the namespace')
+})
+
+test('indexSearch reuses snapshot DocumentRecord cache across isRetired, selectionComplete, and attachDocumentDetails', async (t) => {
+  const handle = await openStore(t)
+  const rag = await openOn(t, handle)
+  const { spaceId } = await rag.createNamespace({ name: 'ns', space: SPACE })
+  const deltaChunks: Array<[string, number[]]> = Array.from({ length: 20 }, (_, i) => [
+    `delta-${i}`,
+    [0.7 - i * 0.01, 0, 0]
+  ])
+  await rag.ingest({
+    namespace: 'ns',
+    documents: [
+      { ...doc('docA', spaceId, [['alpha-0', [1, 0, 0]]]), metadata: { title: 'Alpha' } },
+      { ...doc('docB', spaceId, [['beta-0', [0.9, 0, 0]]]), metadata: { title: 'Beta' } },
+      { ...doc('docC', spaceId, [['gamma-0', [0.8, 0, 0]]]), metadata: { title: 'Gamma' } },
+      { ...doc('docD', spaceId, deltaChunks), metadata: { title: 'Delta' } }
+    ]
+  })
+  await rag.close()
+
+  await inspect(handle.store, async (snapshot) => {
+    const ns = (await snapshot.get<NamespaceRecord>(NAMESPACES, { name: 'ns' }))!
+    const space = (await snapshot.get<SpaceRecord>(SPACES, { spaceId }))!
+    const nativeRows = await snapshot
+      .find<NativeIdRecord>(NATIVE_IDS, { gte: { namespace: 'ns' }, lte: { namespace: 'ns' } })
+      .toArray()
+    const allIds = nativeRows.map((row) => decodeNativeId(row.nativeId))
+
+    const openIndex: OpenIndex = {
+      normalize: false,
+      storage: 'f32',
+      revision: () => ns.revision,
+      rows: () => allIds.length,
+      search(_revision, _query, want, allowlist) {
+        const pool = allowlist ? Array.from(allowlist) : allIds
+        const count = Math.min(want, pool.length)
+        const ids = new BigUint64Array(count)
+        const scores = new Float32Array(count)
+        for (let i = 0; i < count; i++) {
+          ids[i] = pool[i]
+          scores[i] = 1 - i * 0.01
+        }
+        return Promise.resolve({ ids, scores, k: count })
+      }
+    }
+
+    function instrument(base: HyperDBReader) {
+      let inFlight = 0
+      let maxInFlight = 0
+      const docReads = new Map<string, number>()
+      const reader: HyperDBReader = {
+        get: (async (collection: string, query: object) => {
+          inFlight++
+          if (inFlight > maxInFlight) maxInFlight = inFlight
+          if (collection === DOCUMENTS) {
+            const { documentId } = query as { documentId: string }
+            docReads.set(documentId, (docReads.get(documentId) ?? 0) + 1)
+          }
+          try {
+            await delay(2)
+            return await base.get(collection, query)
+          } finally {
+            inFlight--
+          }
+        }) as HyperDBReader['get'],
+        find: ((collection: string, query?: object, options?: { limit?: number }) =>
+          base.find(collection, query, options)) as HyperDBReader['find'],
+        close: () => base.close()
+      }
+      return { reader, docReads, getMaxInFlight: () => maxInFlight }
+    }
+
+    // Namespace-wide query with perDocument=2, k=5 exercises isRetired, selectionComplete, and attachDocumentDetails.
+    const wide = instrument(snapshot)
+    const hits = await indexSearch(
+      wide.reader,
+      ns.revision,
+      space,
+      'f32',
+      { namespace: 'ns' },
+      { vector: new Float32Array([1, 0, 0]), spaceId },
+      5,
+      () => Promise.resolve(openIndex),
+      { strict: false, perDocument: 2 }
+    )
+    t.ok(Array.isArray(hits), 'indexSearch returned hits')
+    const list = hits as SearchHit[]
+    t.alike(
+      list.map((hit) => hit.documentId),
+      ['docA', 'docB', 'docC', 'docD', 'docD'],
+      'diverse selection returned expected documents'
+    )
+    t.is(list[0].chunkCount, 1, 'docA chunkCount attached from cache')
+    t.alike(list[0].documentMetadata, { title: 'Alpha' }, 'docA metadata attached from cache')
+    t.alike(list[0].citation, { title: 'Alpha' }, 'docA citation attached from cache')
+    t.is(list[3].chunkCount, 20, 'docD chunkCount attached from cache')
+    t.alike(list[3].documentMetadata, { title: 'Delta' }, 'docD metadata attached from cache')
+    for (const id of ['docA', 'docB', 'docC', 'docD']) {
+      t.is(wide.docReads.get(id), 1, `${id} read at most once from DOCUMENTS`)
+    }
+    t.ok(
+      wide.getMaxInFlight() >= 2,
+      `candidates() ran concurrently (maxInFlight=${wide.getMaxInFlight()})`
+    )
+
+    // Scoped query exercises resolveDocuments -> nativeIdsOf -> attachDocumentDetails reuse and batching.
+    const scoped = instrument(snapshot)
+    const scopedHits = await indexSearch(
+      scoped.reader,
+      ns.revision,
+      space,
+      'f32',
+      { namespace: 'ns', documentIds: ['docA', 'docB', 'docC', 'docD'] },
+      { vector: new Float32Array([1, 0, 0]), spaceId },
+      4,
+      () => Promise.resolve(openIndex),
+      { strict: true }
+    )
+    t.ok(Array.isArray(scopedHits), 'scoped indexSearch returned hits')
+    for (const id of ['docA', 'docB', 'docC', 'docD']) {
+      t.is(scoped.docReads.get(id), 1, `scoped ${id} read at most once from DOCUMENTS`)
+    }
+    t.ok(
+      scoped.getMaxInFlight() >= 2,
+      `nativeIdsOf() and candidates() ran concurrently (maxInFlight=${scoped.getMaxInFlight()})`
+    )
+  })
 })
